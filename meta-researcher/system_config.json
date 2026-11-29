@@ -1,0 +1,85 @@
+{
+  "schema_version": 1,
+  "execution_backend_mode": "hybrid_dsh",
+  "available_backend_modes": {
+    "hybrid_dsh": "T=5 混合降本模式：5 个非方向高频角色（orthogonality-review/memory-logic-review/coder/reviewer/curator）优先走 dsh（失败自动升级 agy），全部长程规划与方向把控 100% 锁定 agy。",
+    "pure_agy": "纯 agy 模式：全链路 100% 使用 agy（自动启用跨额度桶 Claude ↔ Gemini 容灾），完全不调用 dsh。"
+  },
+  "dsh_settings": {
+    "difficulty_threshold": 5,
+    "delegated_tier1_roles": [
+      "orthogonality-review",
+      "memory-logic-review",
+      "coder",
+      "reviewer",
+      "curator"
+    ],
+    "protected_agy_only_roles": [
+      "survey",
+      "revise",
+      "build",
+      "repair",
+      "planner",
+      "analyst",
+      "research-query",
+      "literature-screen"
+    ],
+    "dsh_binary": "/home/data3/zr/.local/bin/dsh",
+    "dsh_env_file": "/home/data3/zr/.dsh/.env",
+    "dsh_timeout_seconds": 120
+  },
+  "model_chains": {
+    "survey": [
+      "gemini-4-hydrogen-high",
+      "gemini-4-argon-medium",
+      "claude-opus-5-5-medium"
+    ],
+    "revise": [
+      "gemini-4-hydrogen-high",
+      "gemini-4-argon-medium",
+      "claude-opus-5-5-medium"
+    ],
+    "build": [
+      "claude-opus-5-5-medium",
+      "gemini-4-hydrogen-high",
+      "gemini-4-argon-medium"
+    ],
+    "repair": [
+      "claude-opus-5-5-medium",
+      "gemini-4-hydrogen-high",
+      "gemini-4-argon-medium"
+    ],
+    "tier1": [
+      "claude-sonnet-5-5-medium",
+      "gemini-4-argon-medium",
+      "gemini-4-hydrogen-medium"
+    ]
+  },
+  "failover_policy": {
+    "default_cooldown_seconds": 1800,
+    "bucket_level_cooldown": true
+  },
+  "scheduling": {
+    "parallel_mode": "parallel_dual_gpu",
+    "max_paradigms": 4
+  },
+  "tier1_v3_defaults": {
+    "max_batches": 3,
+    "max_experiments": 9,
+    "branches": 3,
+    "concurrency": 1,
+    "frontier_size": 4,
+    "pareto_frontier": true,
+    "intervention_mode": "coupled",
+    "coder_self_repair_attempts": 2,
+    "auto_apply_refutations": true,
+    "independent_review": true,
+    "paradigm_pivot_batches": 2
+  },
+  "paths": {
+    "loop_bin": "/home/data3/zr/code/rPPG_MER/research_proj/loop-research-agy/.venv/bin/loop-research",
+    "agy_bin": "/home/data3/zr/.local/bin/agy",
+    "harness_dir": "/home/data3/zr/code/rPPG_MER/mmme_frozen_harness",
+    "experiment_python": "/home/data3/zr/anaconda3/bin/python"
+  }
+}

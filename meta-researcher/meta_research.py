@@ -30,13 +30,21 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from model_router import MODEL_CHAINS, run_agy_with_failover
+from config_loader import (
+    DEFAULT_CONFIG_PATH,
+    VALID_BACKEND_MODES,
+    load_system_config,
+    resolve_dsh_roles,
+    save_system_config,
+)
+from model_router import DSH_DELEGATED_TIER1_ROLES, MODEL_CHAINS, run_agy_with_failover
 from review_board import render_review_board, serve_review_board
 
-LOOP_BIN = Path("/home/data3/zr/code/rPPG_MER/research_proj/loop-research-agy/.venv/bin/loop-research")
-AGY_BIN = shutil.which("agy") or "/home/data3/zr/.local/bin/agy"
-HARNESS_DIR = Path("/home/data3/zr/code/rPPG_MER/mmme_frozen_harness")
-EXPERIMENT_PYTHON = "/home/data3/zr/anaconda3/bin/python"
+_SYS_CFG = load_system_config()
+LOOP_BIN = Path(_SYS_CFG["paths"]["loop_bin"])
+AGY_BIN = shutil.which("agy") or _SYS_CFG["paths"]["agy_bin"]
+HARNESS_DIR = Path(_SYS_CFG["paths"]["harness_dir"])
+EXPERIMENT_PYTHON = _SYS_CFG["paths"]["experiment_python"]
 
 
 class Strict(BaseModel):
@@ -375,8 +383,8 @@ def cmd_revise(goal_path: Path, workspace: Path, feedback_path: Path | None = No
     return revised
 
 
-def cmd_approve(workspace: Path, approved_by: str = "user") -> dict:
-    """Stage C: Sign off the reviewed proposal, creating `approved_plan.json` and syncing `paradigm_queue.json`."""
+def cmd_approve(workspace: Path, approved_by: str = "user", backend_mode: str | None = None) -> dict:
+    """Stage C: Sign off the reviewed proposal, locking mode (`hybrid_dsh` vs `pure_agy`) & plan."""
     draft_path = workspace / "proposal_draft.json"
     if not draft_path.is_file():
         raise RuntimeError(f"No proposal_draft.json in {workspace}. Run `survey` first.")
@@ -384,6 +392,7 @@ def cmd_approve(workspace: Path, approved_by: str = "user") -> dict:
     fb_path = workspace / "review_feedback.json"
     feedback = json.loads(fb_path.read_text(encoding="utf-8")) if fb_path.is_file() else {}
     fb_dirs = feedback.get("directions", {})
+    cfg = load_system_config(workspace)
 
     approved_paradigms = []
     for p in draft.get("paradigms", []):
@@ -402,7 +411,16 @@ def cmd_approve(workspace: Path, approved_by: str = "user") -> dict:
     if not approved_paradigms:
         raise RuntimeError("Cannot approve plan: zero paradigms remain after filtering rejected directions.")
 
-    parallel_mode = feedback.get("parallel_mode", "parallel_dual_gpu")
+    parallel_mode = feedback.get("parallel_mode") or cfg["scheduling"]["parallel_mode"]
+    chosen_backend_mode = backend_mode or feedback.get("execution_backend_mode") or cfg["execution_backend_mode"]
+    if chosen_backend_mode not in VALID_BACKEND_MODES:
+        raise ValueError(f"Invalid execution_backend_mode: {chosen_backend_mode!r}; expected {VALID_BACKEND_MODES}")
+
+    # Persist unified per-workspace system_config.json so all components read the exact approved parameters
+    cfg["execution_backend_mode"] = chosen_backend_mode
+    cfg["scheduling"]["parallel_mode"] = parallel_mode
+    save_system_config(cfg, workspace / "system_config.json")
+
     queue_payload = {
         "diagnosis_of_past_failures": draft.get("diagnosis_of_past_failures", ""),
         "hardware_scheduling_strategy": draft.get("hardware_scheduling_strategy", ""),
@@ -424,6 +442,8 @@ def cmd_approve(workspace: Path, approved_by: str = "user") -> dict:
         "plan_sha256": plan_digest,
         "approved_paradigm_ids": [p["id"] for p in approved_paradigms],
         "parallel_mode": parallel_mode,
+        "execution_backend_mode": chosen_backend_mode,
+        "active_dsh_roles": resolve_dsh_roles(cfg, chosen_backend_mode),
         "global_note": feedback.get("global_note", ""),
     }
     atomic_json(workspace / "approved_plan.json", approval_record)
@@ -530,20 +550,39 @@ def cmd_repair_build(workspace: Path, paradigm_id: str, stderr_text: str, *, tim
         raise RuntimeError(f"Builder self-repair failed on {actual_model} for {paradigm_id}: {proc.stderr[:500]}")
 
 
-def cmd_execute(workspace: Path, paradigm_id: str, *, gpu_index: int | None = None, skip_approval: bool = False) -> dict:
-    require_approval(workspace, paradigm_id, skip_approval=skip_approval)
+def cmd_execute(
+    workspace: Path,
+    paradigm_id: str,
+    *,
+    gpu_index: int | None = None,
+    backend_mode: str | None = None,
+    skip_approval: bool = False,
+) -> dict:
+    approval = require_approval(workspace, paradigm_id, skip_approval=skip_approval)
     verify_global_harness()
+    cfg = load_system_config(workspace)
+    active_mode = backend_mode or approval.get("execution_backend_mode") or cfg["execution_backend_mode"]
+    dsh_roles = resolve_dsh_roles(cfg, active_mode)
+
     repo_dir = (workspace / "paradigms" / paradigm_id).resolve()
     spec_path = repo_dir / "study_spec.json"
     run_dir = (workspace / "runs" / paradigm_id).resolve()
     env = dict(os.environ)
-    tier1_chain = MODEL_CHAINS["tier1"]
-    env.setdefault("LOOP_AGY_MODEL", tier1_chain[0])
-    env.setdefault("LOOP_AGY_FALLBACK_MODELS", ",".join(tier1_chain[1:]))
+    tier1_chain = cfg["model_chains"]["tier1"]
+    env["LOOP_AGY_MODEL"] = tier1_chain[0]
+    env["LOOP_AGY_FALLBACK_MODELS"] = ",".join(tier1_chain[1:])
     env["LOOP_AGY_HEALTH_FILE"] = str((workspace / "model_health.json").resolve())
+    env["LOOP_DSH_ROLES"] = ",".join(dsh_roles)
+    env["LOOP_DSH_BINARY"] = cfg["dsh_settings"]["dsh_binary"]
+    env["LOOP_DSH_ENV_FILE"] = cfg["dsh_settings"]["dsh_env_file"]
+    env["LOOP_DSH_TIMEOUT"] = str(cfg["dsh_settings"]["dsh_timeout_seconds"])
     if gpu_index is not None:
         env["CUDA_VISIBLE_DEVICES"] = str(gpu_index)
-        print(f"=== ASSIGNING {paradigm_id} -> CUDA_VISIBLE_DEVICES={gpu_index} (Tier-1 chain: {' -> '.join(tier1_chain)}) ===", flush=True)
+    print(
+        f"=== EXECUTING {paradigm_id} | mode={active_mode} | GPU={gpu_index} "
+        f"| agy_chain={' -> '.join(tier1_chain)} | dsh_roles={env['LOOP_DSH_ROLES'] or '<disabled>'} ===",
+        flush=True,
+    )
 
     if not (run_dir / "state.json").is_file():
         for attempt in range(3):
@@ -603,8 +642,17 @@ def cmd_execute(workspace: Path, paradigm_id: str, *, gpu_index: int | None = No
     return record
 
 
-def cmd_auto(goal_path: Path, workspace: Path, max_paradigms: int, *, skip_approval: bool = False) -> None:
+def cmd_auto(
+    goal_path: Path,
+    workspace: Path,
+    max_paradigms: int,
+    *,
+    backend_mode: str | None = None,
+    skip_approval: bool = False,
+) -> None:
     approval = require_approval(workspace, skip_approval=skip_approval)
+    cfg = load_system_config(workspace)
+    active_mode = backend_mode or approval.get("execution_backend_mode") or cfg["execution_backend_mode"]
     hw = probe_hardware(workspace)
     queue_path = workspace / "paradigm_queue.json"
     if not queue_path.is_file():
@@ -621,12 +669,15 @@ def cmd_auto(goal_path: Path, workspace: Path, max_paradigms: int, *, skip_appro
         print("=== ALL USER-APPROVED PARADIGMS COMPLETED. RUN `survey` FOR NEXT STRATEGIC ROUND ===", flush=True)
         return
 
-    parallel_mode = approval.get("parallel_mode", "parallel_dual_gpu")
+    parallel_mode = approval.get("parallel_mode") or cfg["scheduling"]["parallel_mode"]
     gpu_count = max(1, hw.get("gpu_count", 1))
     use_parallel = (parallel_mode == "parallel_dual_gpu" and gpu_count >= 2 and len(candidates) >= 2)
 
     if use_parallel:
-        print(f"=== HARDWARE-AWARE PARALLEL SCHEDULER: {gpu_count} GPUs detected, building & dispatching waves ===", flush=True)
+        print(
+            f"=== HARDWARE-AWARE PARALLEL SCHEDULER: {gpu_count} GPUs | mode={active_mode} ===",
+            flush=True,
+        )
         for chosen in candidates:
             existing_repo = workspace / "paradigms" / chosen["id"]
             if not ((existing_repo / ".git").is_dir() and (existing_repo / "study_spec.json").is_file()):
@@ -635,7 +686,9 @@ def cmd_auto(goal_path: Path, workspace: Path, max_paradigms: int, *, skip_appro
             wave = candidates[wave_start:wave_start + gpu_count]
             with ThreadPoolExecutor(max_workers=len(wave)) as pool:
                 futs = {
-                    pool.submit(cmd_execute, workspace, p["id"], gpu_index=idx, skip_approval=skip_approval): p
+                    pool.submit(
+                        cmd_execute, workspace, p["id"], gpu_index=idx, backend_mode=active_mode, skip_approval=skip_approval
+                    ): p
                     for idx, p in enumerate(wave)
                 }
                 for fut in as_completed(futs):
@@ -646,13 +699,13 @@ def cmd_auto(goal_path: Path, workspace: Path, max_paradigms: int, *, skip_appro
         return
 
     for chosen in candidates:
-        print(f"=== TIER-2 EXECUTING APPROVED PARADIGM: {chosen['id']} ({chosen['title']}) ===", flush=True)
+        print(f"=== TIER-2 EXECUTING APPROVED PARADIGM: {chosen['id']} ({chosen['title']}) | mode={active_mode} ===", flush=True)
         existing_repo = workspace / "paradigms" / chosen["id"]
         if not ((existing_repo / ".git").is_dir() and (existing_repo / "study_spec.json").is_file()):
             cmd_build(workspace, chosen["id"], goal_path, skip_approval=skip_approval)
         else:
             print(f"=== REUSING BUILT PARADIGM REPO: {existing_repo} ===", flush=True)
-        result = cmd_execute(workspace, chosen["id"], gpu_index=0, skip_approval=skip_approval)
+        result = cmd_execute(workspace, chosen["id"], gpu_index=0, backend_mode=active_mode, skip_approval=skip_approval)
         if result["verdict"] == "goal_met":
             print(f"=== GOAL MET BY PARADIGM {chosen['id']} ===", flush=True)
             return
@@ -700,9 +753,10 @@ def main():
     p_revise.add_argument("--feedback", type=Path, default=None)
     p_revise.add_argument("--note", type=str, default=None)
 
-    p_approve = sub.add_parser("approve", help="Stage C: Sign off reviewed directions and unlock Tier-1 execution")
+    p_approve = sub.add_parser("approve", help="Stage C: Sign off reviewed directions and lock execution backend mode")
     p_approve.add_argument("workspace", type=Path)
     p_approve.add_argument("--by", default="user")
+    p_approve.add_argument("--mode", choices=VALID_BACKEND_MODES, default=None, help="Override execution_backend_mode")
 
     p_build = sub.add_parser("build", help="Build a user-approved paradigm repo")
     p_build.add_argument("workspace", type=Path)
@@ -714,16 +768,21 @@ def main():
     p_exec.add_argument("workspace", type=Path)
     p_exec.add_argument("paradigm_id")
     p_exec.add_argument("--gpu", type=int, default=None)
+    p_exec.add_argument("--mode", choices=VALID_BACKEND_MODES, default=None, help="hybrid_dsh or pure_agy")
     p_exec.add_argument("--skip-approval", action="store_true")
 
     p_auto = sub.add_parser("auto", help="Execute all user-approved paradigms with hardware-aware scheduling")
     p_auto.add_argument("goal", type=Path)
     p_auto.add_argument("workspace", type=Path)
-    p_auto.add_argument("--max-paradigms", type=int, default=3)
+    p_auto.add_argument("--max-paradigms", type=int, default=4)
+    p_auto.add_argument("--mode", choices=VALID_BACKEND_MODES, default=None, help="hybrid_dsh or pure_agy")
     p_auto.add_argument("--skip-approval", action="store_true")
 
     p_status = sub.add_parser("status", help="Inspect hardware, workflow stage, approval, and history")
     p_status.add_argument("workspace", type=Path)
+
+    p_cfg = sub.add_parser("show-config", help="Print resolved unified system_config.json")
+    p_cfg.add_argument("workspace", type=Path, nargs="?", default=None)
 
     args = parser.parse_args()
     if args.command == "survey":
@@ -738,15 +797,17 @@ def main():
     elif args.command == "revise":
         cmd_revise(args.goal, args.workspace, feedback_path=args.feedback, note=args.note)
     elif args.command == "approve":
-        cmd_approve(args.workspace, approved_by=args.by)
+        cmd_approve(args.workspace, approved_by=args.by, backend_mode=args.mode)
     elif args.command == "build":
         cmd_build(args.workspace, args.paradigm_id, args.goal, skip_approval=args.skip_approval)
     elif args.command == "execute":
-        cmd_execute(args.workspace, args.paradigm_id, gpu_index=args.gpu, skip_approval=args.skip_approval)
+        cmd_execute(args.workspace, args.paradigm_id, gpu_index=args.gpu, backend_mode=args.mode, skip_approval=args.skip_approval)
     elif args.command == "auto":
-        cmd_auto(args.goal, args.workspace, args.max_paradigms, skip_approval=args.skip_approval)
+        cmd_auto(args.goal, args.workspace, args.max_paradigms, backend_mode=args.mode, skip_approval=args.skip_approval)
     elif args.command == "status":
         cmd_status(args.workspace)
+    elif args.command == "show-config":
+        print(json.dumps(load_system_config(args.workspace), ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":

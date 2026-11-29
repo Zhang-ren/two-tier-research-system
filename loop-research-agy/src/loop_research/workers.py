@@ -36,6 +36,82 @@ def agy_executable() -> str:
     return str(path)
 
 
+DSH_FORBIDDEN_DIRECTION_ROLES = frozenset({
+    "planner",
+    "analyst",
+    "research-query",
+    "literature-screen",
+})
+
+
+def dsh_executable() -> str | None:
+    candidate = os.environ.get("LOOP_DSH_BINARY") or shutil.which("dsh") or "/home/data3/zr/.local/bin/dsh"
+    if candidate:
+        path = Path(candidate)
+        if path.is_file() and os.access(path, os.X_OK):
+            return str(path)
+    return None
+
+
+def _load_dsh_env_file() -> dict[str, str]:
+    env_path = Path(os.environ.get("LOOP_DSH_ENV_FILE", str(Path.home() / ".dsh" / ".env")))
+    loaded: dict[str, str] = {}
+    if not env_path.is_file():
+        return loaded
+    for line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        if s.startswith("export "):
+            s = s[len("export "):].strip()
+        k, v = s.split("=", 1)
+        loaded[k.strip()] = v.strip().strip('"').strip("'")
+    return loaded
+
+
+def _extract_json_object(text: str) -> dict:
+    s = (text or "").strip()
+    m = re.search(r"```(?:json)?\s*(\{.*\})\s*```", s, re.S)
+    if m:
+        s = m.group(1)
+    else:
+        i, j = s.find("{"), s.rfind("}")
+        if i != -1 and j > i:
+            s = s[i:j + 1]
+    obj = json.loads(s)
+    if not isinstance(obj, dict):
+        raise ValueError("Expected top-level JSON object")
+    return obj
+
+
+def _parse_dsh_ndjson(raw: str) -> tuple[str | None, dict]:
+    final_text = None
+    meta: dict = {}
+    for line in (raw or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            ev = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        if "sessionId" in ev:
+            meta["thread_id"] = ev["sessionId"]
+        if isinstance(ev.get("usage"), dict):
+            u = ev["usage"]
+            meta["usage"] = {
+                "input_tokens": u.get("inputTokens", u.get("input_tokens", 0)),
+                "output_tokens": u.get("outputTokens", u.get("output_tokens", 0)),
+                "cache_read_tokens": u.get("cacheReadTokens", u.get("cache_read_tokens", 0)),
+                "total_tokens": u.get("totalTokens", u.get("total_tokens", 0)),
+            }
+        if ev.get("type") == "final" and isinstance(ev.get("text"), str):
+            final_text = ev["text"]
+    return final_text, meta
+
+
 def bwrap_executable() -> str | None:
     candidate = os.environ.get("LOOP_BWRAP_BINARY") or shutil.which("bwrap")
     if candidate:
@@ -329,7 +405,6 @@ class AgyWorker:
             "If asked for code, return the complete artifact text specified in the task in the code field; do not execute training.\n"
             + json.dumps(payload, ensure_ascii=False)
         )
-        binary = agy_executable()
         env = dict(os.environ)
         # Use the user-authorized agy CLI login. Do not forward unrelated API secrets to workers.
         for key in list(env):
@@ -339,16 +414,113 @@ class AgyWorker:
         temporary.mkdir()
         env["TMPDIR"] = str(temporary)
 
+        # T<=5 Hybrid dsh Routing: strictly bounded non-directional roles try dsh first;
+        # planning & direction-control roles are hard-forbidden from dsh and always stay on agy.
+        dsh_roles_cfg = {
+            r.strip() for r in os.environ.get("LOOP_DSH_ROLES", "").split(",") if r.strip()
+        }
+        dsh_bin = dsh_executable()
+        failover_history: list[dict] = []
+        started = time.time()
+
+        if role in dsh_roles_cfg and role not in DSH_FORBIDDEN_DIRECTION_ROLES and dsh_bin:
+            dsh_env = dict(os.environ)
+            dsh_env.update(_load_dsh_env_file())
+            dsh_env["TMPDIR"] = str(temporary)
+            dsh_timeout = min(self.timeout, int(os.environ.get("LOOP_DSH_TIMEOUT", "120")))
+            schema_text = schema_path.read_text(encoding="utf-8")
+            dsh_prompt = (
+                prompt
+                + "\n\nSTRICT JSON SCHEMA (return ONLY a single raw JSON object matching this schema exactly; "
+                "all enum/ID values must match input; NO extra keys):\n"
+                + schema_text
+            )
+            dsh_started = time.time()
+            dsh_reason = None
+            dsh_proc = None
+            with ((directory / "dsh_output.jsonl").open("w") as dsh_out,
+                  (directory / "dsh_stderr.log").open("w") as dsh_err):
+                dsh_proc = subprocess.Popen(
+                    [dsh_bin, "headless", "--permission-mode", "read-only", "--json", "-"],
+                    cwd=directory, stdout=dsh_out, stderr=dsh_err,
+                    stdin=subprocess.PIPE, env=dsh_env, start_new_session=True,
+                )
+                assert dsh_proc.stdin is not None
+                try:
+                    dsh_proc.stdin.write(dsh_prompt.encode("utf-8"))
+                    dsh_proc.stdin.close()
+                except BrokenPipeError:
+                    pass
+                while dsh_proc.poll() is None:
+                    if cancel_check and cancel_check():
+                        dsh_reason = "cancelled"
+                    elif time.time() - dsh_started > dsh_timeout:
+                        dsh_reason = "timeout"
+                    if dsh_reason:
+                        try:
+                            os.killpg(dsh_proc.pid, signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+                        try:
+                            dsh_proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            try:
+                                os.killpg(dsh_proc.pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                            dsh_proc.wait()
+                        break
+                    time.sleep(0.2)
+            if dsh_reason == "cancelled":
+                raise WorkerCancelled(f"{call_id}: cancelled during dsh execution")
+            raw_dsh = (directory / "dsh_output.jsonl").read_text(encoding="utf-8", errors="replace")
+            final_dsh, dsh_meta = _parse_dsh_ndjson(raw_dsh)
+            dsh_ok = False
+            dsh_err_msg = ""
+            if not dsh_reason and dsh_proc.returncode == 0 and final_dsh:
+                try:
+                    parsed_obj = _extract_json_object(final_dsh)
+                    result = response.model_validate(parsed_obj)
+                    dsh_ok = True
+                except Exception as exc:
+                    dsh_err_msg = f"dsh_validation_error: {str(exc)[:220]}"
+            else:
+                dsh_err_msg = f"dsh_exit={dsh_proc.returncode}, reason={dsh_reason}"
+            if dsh_ok:
+                finished = time.time()
+                metadata = {
+                    "call_id": call_id, "role": role, "started": started, "finished": finished,
+                    "exit_code": 0, "reason": None, "directory": str(directory),
+                    "usage": dsh_meta.get("usage"), "thread_id": dsh_meta.get("thread_id"),
+                    "backend": "dsh",
+                    "model_requested": "dsh:deepseek-flash",
+                    "model_actual": "dsh:deepseek-flash",
+                    "failover_history": [],
+                    "isolated": True, "native_memory": False,
+                    "isolation_backend": "dsh-read-only",
+                    "host_tool_bridge_inherited": False,
+                    "input_sha256": digest((directory / "input.json").read_bytes()),
+                }
+                atomic(directory / "metadata.json", canonical(metadata))
+                atomic(directory / "result.json", canonical(result.model_dump()))
+                return result, metadata
+            failover_history.append({
+                "model": "dsh:deepseek-flash",
+                "exit_code": dsh_proc.returncode if dsh_proc else -1,
+                "reason": dsh_reason or dsh_err_msg,
+                "failover_triggered": True,
+                "escalated_to": "agy",
+            })
+
+        binary = agy_executable()
         candidates = self._candidate_models()
         primary_requested = self.model or os.environ.get("LOOP_AGY_MODEL")
         actual_model = candidates[0]
-        started = time.time()
         reason = None
         process = None
         raw_output = ""
         final_message = None
         parsed_meta: dict = {}
-        failover_history: list[dict] = []
 
         for idx, cand_model in enumerate(candidates):
             actual_model = cand_model

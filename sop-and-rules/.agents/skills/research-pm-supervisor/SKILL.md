@@ -42,12 +42,16 @@ description: >-
 3. 系统将旧草案归档至 `revisions/`，针对用户的每条批注与问题逐条回应并更新阶段排期与甘特图，重新渲染 `review_board.html`。
 4. **重复 Stage B 直到用户明确表示“方案没问题，批准按此执行”。**
 
-### Stage C · 显式签字批准（解锁硬审批门）
-1. 收到用户明确批准指令后运行：
+### Stage C · 显式签字批准与执行模式确认（解锁硬审批门）
+1. **启动前必问**：向用户确认本次运行的**执行后端模式**（可在 `review_board.html` 顶部直接切换，也可在对话中指定）：
+   - `hybrid_dsh`（推荐省额度）：`T ≤ 5` 的 5 个非方向角色（`orthogonality-review`、`memory-logic-review`、`coder`、`reviewer`、`curator`）优先走 `dsh`、失败自动升级 `agy`；所有长程规划与方向控制（`survey`/`revise`/`build`/`repair`/`planner`/`analyst`/`research-query`/`literature-screen`）100% 锁定 `agy`。
+   - `pure_agy`：全链路纯 `agy`（含跨额度桶容灾），完全关闭 `dsh`。
+2. 所有模型链、阈值、并行模式与路径参数均统一读取/修改自 `/home/data3/zr/code/rPPG_MER/research_proj/meta-researcher/system_config.json`（批准后会固化一份到 `<workspace>/system_config.json`）。
+3. 收到用户明确批准指令与模式选择后运行：
    ```bash
-   $PY $META approve <workspace> --by user
+   $PY $META approve <workspace> --by user --mode <hybrid_dsh|pure_agy>
    ```
-2. 生成带 SHA256 签名的 `approved_plan.json`，并将 `paradigm_queue.json` 严格锁定为用户批准的方向与优先级顺序。
+4. 生成带 SHA256 签名的 `approved_plan.json` 与 `<workspace>/system_config.json`，并将 `paradigm_queue.json` 严格锁定为用户批准的方向与优先级顺序。
 
 ### Stage D · 资源感知调度与后台挂起执行
 1. 仅在 `approved_plan.json` 就绪后，调用下层系统执行：

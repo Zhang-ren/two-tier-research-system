@@ -24,33 +24,20 @@ import time
 from pathlib import Path
 from typing import Callable
 
-MODEL_CHAINS: dict[str, list[str]] = {
-    "survey": [
-        "gemini-4-hydrogen-high",
-        "gemini-4-argon-medium",
-        "claude-opus-5-5-medium",
-    ],
-    "revise": [
-        "gemini-4-hydrogen-high",
-        "gemini-4-argon-medium",
-        "claude-opus-5-5-medium",
-    ],
-    "build": [
-        "claude-opus-5-5-medium",
-        "gemini-4-hydrogen-high",
-        "gemini-4-argon-medium",
-    ],
-    "repair": [
-        "claude-opus-5-5-medium",
-        "gemini-4-hydrogen-high",
-        "gemini-4-argon-medium",
-    ],
-    "tier1": [
-        "claude-sonnet-5-5-medium",
-        "gemini-4-argon-medium",
-        "gemini-4-hydrogen-medium",
-    ],
-}
+from config_loader import load_system_config
+
+_DEFAULT_CFG = load_system_config()
+
+MODEL_CHAINS: dict[str, list[str]] = dict(_DEFAULT_CFG["model_chains"])
+
+# T=5 Hybrid Routing (loaded from unified system_config.json)
+DSH_DELEGATED_TIER1_ROLES: tuple[str, ...] = tuple(
+    _DEFAULT_CFG["dsh_settings"]["delegated_tier1_roles"]
+)
+
+AGY_PROTECTED_ROLES: tuple[str, ...] = tuple(
+    _DEFAULT_CFG["dsh_settings"]["protected_agy_only_roles"]
+)
 
 FAILOVER_PATTERNS = (
     "resource_exhausted",

@@ -35,16 +35,23 @@ def render_review_board(workspace: Path) -> Path:
     goal_file = proposal.get("goal_file")
     goal = _load_json(Path(goal_file), {}) if goal_file and Path(goal_file).is_file() else {}
     try:
-        from model_router import MODEL_CHAINS as _MODEL_CHAINS
+        from config_loader import load_system_config as _load_sys_cfg
+        _SYS_CFG = _load_sys_cfg(workspace)
     except Exception:
-        _MODEL_CHAINS = {}
+        _SYS_CFG = {}
+    _MODEL_CHAINS = _SYS_CFG.get("model_chains", {})
+    _DSH_ROLES = _SYS_CFG.get("dsh_settings", {}).get("delegated_tier1_roles", [])
+    _AGY_PROTECTED = _SYS_CFG.get("dsh_settings", {}).get("protected_agy_only_roles", [])
 
     payload = {
         "workspace": str(workspace.resolve()),
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
         "goal": goal,
         "hardware": hardware,
+        "system_config": _SYS_CFG,
         "model_chains": _MODEL_CHAINS,
+        "dsh_roles": list(_DSH_ROLES),
+        "agy_protected_roles": list(_AGY_PROTECTED),
         "model_health": model_health,
         "proposal": proposal,
         "feedback": feedback,
@@ -470,7 +477,8 @@ const state = {{
   priorities: {{}},
   comments: {{}},
   answers: {{}},
-  parallel_mode: (DATA.feedback && DATA.feedback.parallel_mode) || "parallel_dual_gpu",
+  parallel_mode: (DATA.feedback && DATA.feedback.parallel_mode) || (DATA.system_config && DATA.system_config.scheduling && DATA.system_config.scheduling.parallel_mode) || "parallel_dual_gpu",
+  execution_backend_mode: (DATA.feedback && DATA.feedback.execution_backend_mode) || (DATA.approval && DATA.approval.execution_backend_mode) || (DATA.system_config && DATA.system_config.execution_backend_mode) || "hybrid_dsh",
   global_note: (DATA.feedback && DATA.feedback.global_note) || "",
   ready_to_approve: Boolean(DATA.feedback && DATA.feedback.ready_to_approve)
 }};
@@ -596,12 +604,20 @@ function renderHardwareAndGantt() {{
     return rem > 0 ? `<span class="chip" style="border-color:#f59e0b;color:#fcd34d;">${{esc(b)}} 冷却中 (剩 ${{Math.ceil(rem/60)}}m)</span>`
                    : `<span class="chip" style="border-color:#22c55e;color:#86efac;">${{esc(b)}} 正常</span>`;
   }}).join(" ");
+  const isHybrid = state.execution_backend_mode === "hybrid_dsh";
   document.getElementById("model-routing-box").innerHTML = `
-    <h4>按阶段模型分工与跨额度桶自动容灾（Claude 触顶直切 Gemini，不浪费同桶重试）</h4>
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
+      <h4 style="margin:0;">执行后端模式选择 & 统一配置（统一读取 <code>system_config.json</code>）</h4>
+      <div class="mode-switch">
+        <button class="${{isHybrid ? 'active' : ''}}" onclick="setBackendMode('hybrid_dsh')">🟢 混合降本模式 (hybrid_dsh · T=5)</button>
+        <button class="${{!isHybrid ? 'active' : ''}}" onclick="setBackendMode('pure_agy')">🔵 纯 agy 模式 (pure_agy)</button>
+      </div>
+    </div>
     <div style="font-size:12.5px;color:#cbd5e1;line-height:1.8;">
-      <div><strong>Stage A/B（调研/修订）</strong>：${{esc((chains.survey || []).join(" → "))}}</div>
-      <div><strong>Stage D1（自主建库/修复）</strong>：${{esc((chains.build || []).join(" → "))}}</div>
-      <div><strong>Stage D2（Tier-1 V3 高频迭代）</strong>：${{esc((chains.tier1 || []).join(" → "))}}</div>
+      <div><strong>Stage A/B（调研/修订 · agy）</strong>：${{esc((chains.survey || []).join(" → "))}}</div>
+      <div><strong>Stage D1（自主建库/修复 · agy）</strong>：${{esc((chains.build || []).join(" → "))}}</div>
+      <div><strong>Stage D2 规划与方向控制（planner / analyst / research-query / literature-screen · 100% 锁定 agy）</strong>：${{esc((chains.tier1 || []).join(" → "))}}</div>
+      <div><strong>Stage D2 执行/审核/提炼（T≤5）</strong>：${{isHybrid ? `优先 <code>dsh</code>（失败自动升级 agy）：<code>${{esc((DATA.dsh_roles || []).join(", "))}}</code>` : `已切为 <strong>纯 agy 模式</strong>（dsh 关闭，全链路走 agy 跨桶容灾）`}}</div>
     </div>
     ${{bucketBadges ? `<div class="chips">${{bucketBadges}}</div>` : `<div class="muted" style="margin-top:4px;">当前各额度桶健康正常（无冷却事件）。</div>`}}
   `;
@@ -795,6 +811,13 @@ function setPriority(id, val) {{
 function setParallelMode(mode) {{
   state.parallel_mode = mode;
   renderHardwareAndGantt();
+  updateSummary();
+}}
+
+function setBackendMode(mode) {{
+  state.execution_backend_mode = mode;
+  renderHardwareAndGantt();
+  updateSummary();
 }}
 
 function updateSummary() {{
@@ -803,8 +826,9 @@ function updateSummary() {{
   const nDis = vals.filter(v => v === "discuss").length;
   const nRej = vals.filter(v => v === "reject").length;
   const modeLabel = state.parallel_mode === "parallel_dual_gpu" ? "⚡双卡并行" : "🐢单卡串行";
+  const backendLabel = state.execution_backend_mode === "hybrid_dsh" ? "🟢混合dsh(T=5)" : "🔵纯agy";
   document.getElementById("live-summary").innerHTML =
-    `当前勾选：<strong>✅ 批准 ${{nApp}}</strong> · <strong>💬 讨论 ${{nDis}}</strong> · <strong>❌ 淘汰 ${{nRej}}</strong> · 调度：<strong>${{modeLabel}}</strong>`;
+    `当前勾选：<strong>✅ 批准 ${{nApp}}</strong> · <strong>💬 讨论 ${{nDis}}</strong> · <strong>❌ 淘汰 ${{nRej}}</strong> · 调度：<strong>${{modeLabel}}</strong> · 后端：<strong>${{backendLabel}}</strong>`;
 }}
 
 function buildFeedbackPayload(readyToApprove) {{
@@ -820,6 +844,7 @@ function buildFeedbackPayload(readyToApprove) {{
     saved_at: new Date().toISOString(),
     ready_to_approve: Boolean(readyToApprove),
     parallel_mode: state.parallel_mode,
+    execution_backend_mode: state.execution_backend_mode,
     directions,
     question_answers: state.answers,
     global_note: (state.global_note || "").trim()
@@ -856,7 +881,11 @@ function downloadFeedback(readyToApprove = false) {{
 
 function copyMarkdownSummary() {{
   const payload = buildFeedbackPayload(false);
-  const lines = ["### 我的科研方案批注反馈", `- **调度模式**：${{payload.parallel_mode}}`];
+  const lines = [
+    "### 我的科研方案批注反馈",
+    `- **调度模式**：${{payload.parallel_mode}}`,
+    `- **后端模式**：${{payload.execution_backend_mode}}`
+  ];
   Object.entries(payload.directions).forEach(([id, info]) => {{
     lines.push(`- **${{id}}** [决策: ${{info.decision}}, 优先级: ${{info.priority}}]` + (info.comment ? `：${{info.comment}}` : ""));
   }});
