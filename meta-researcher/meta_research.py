@@ -487,10 +487,10 @@ def cmd_build(workspace: Path, paradigm_id: str, goal_path: Path, *, timeout: in
         f"   - V3 settings: `max_batches: 3`, `max_experiments: 9`, `branches: 3`, `concurrency: 1`, `frontier_size: 4`, `pareto_frontier: true`, "
         f"`intervention_mode: \"coupled\"`, `coder_self_repair_attempts: 2`, `auto_apply_refutations: true`, `independent_review: true`, "
         f"`project_key: \"{goal['project_key']}\"`, `shared_memory_dir: \"{goal['shared_memory_dir']}\"`.\n"
-        f"6. Initialize git in `{repo_dir}`, commit all files, and verify BOTH:\n"
+        f"6. Initialize git in `{repo_dir}`, commit all files, and verify BOTH synchronously (<20s each):\n"
         f"   - `{LOOP_BIN} preflight {repo_dir}/study_spec.json` returns `status: ready`\n"
         f"   - `LOOP_PARAMETERS_JSON=<baseline> {EXPERIMENT_PYTHON} {repo_dir}/smoke_check.py` exits 0.\n"
-        "7. Reply with a short confirmation once verified."
+        "7. CRITICAL EXECUTION CONSTRAINT: NEVER launch background tasks or run full 9-fold `run_spotting.py` during build (that triggers print_timeout). Keep every shell command fast (<20s) and synchronous, commit cleanly, and reply with a short confirmation immediately."
     )
     log_dir = workspace / "build_logs" / paradigm_id
     log_dir.mkdir(parents=True, exist_ok=True)

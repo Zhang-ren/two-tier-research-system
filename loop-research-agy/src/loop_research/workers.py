@@ -184,6 +184,37 @@ def response_schema(model: type[BaseModel], *, source_ids=None, evidence_ids=Non
     return convert(model.model_json_schema())
 
 
+def _compact_payload_for_cli(payload: dict, max_bytes: int = 110_000) -> dict:
+    """Keep serialized prompt safely below Linux MAX_ARG_STRLEN (131,072 bytes) for `agy --print=...`."""
+    raw = json.dumps(payload, ensure_ascii=False)
+    if len(raw.encode("utf-8")) <= max_bytes:
+        return payload
+
+    def _trim_obj(obj, str_limit: int):
+        if isinstance(obj, dict):
+            out = {}
+            for k, v in obj.items():
+                if k in {"id", "source_id", "source_ids", "evidence_id", "evidence_ids", "title", "url", "year", "metrics", "code", "source_paths", "entrypoint_paths", "allowed_machine_targets"}:
+                    out[k] = v
+                elif k == "upstream_method" and isinstance(v, str):
+                    out[k] = v[:2500]
+                elif isinstance(v, str) and len(v) > str_limit:
+                    out[k] = v[:str_limit] + "...[truncated]"
+                else:
+                    out[k] = _trim_obj(v, str_limit)
+            return out
+        if isinstance(obj, list):
+            return [_trim_obj(x, str_limit) for x in obj]
+        return obj
+
+    compacted = payload
+    for limit in (800, 400, 200, 120):
+        compacted = _trim_obj(payload, limit)
+        if len(json.dumps(compacted, ensure_ascii=False).encode("utf-8")) <= max_bytes:
+            return compacted
+    return compacted
+
+
 def _extract_json_text(raw: str) -> str:
     text = raw.strip()
     fence = re.match(r"^```(?:json)?\s*\n(.*?)\n```\s*$", text, flags=re.DOTALL)
@@ -395,6 +426,7 @@ class AgyWorker:
                 payload = {**payload, "upstream_method": method.read_text(),
                            "method_scope": "Reuse relevant research reasoning only. Do not run the upstream's outer workflow, user selection stages, training budgets or direct memory writes. This bounded task's protocol takes precedence."}
                 atomic(directory / "input.json", canonical(payload))
+        cli_payload = _compact_payload_for_cli(payload, max_bytes=110_000)
         prompt = (
             f"You are the bounded {role} worker of an evidence-driven research workflow. "
             "The task input follows this instruction and is also saved as input.json. It contains all authorized context. "
@@ -403,8 +435,10 @@ class AgyWorker:
             "Return ONLY the requested JSON response matching the schema. Source/evidence IDs must come from the input. "
             "Distinguish observations from causal explanations. Do not invent metrics. "
             "If asked for code, return the complete artifact text specified in the task in the code field; do not execute training.\n"
-            + json.dumps(payload, ensure_ascii=False)
+            + json.dumps(cli_payload, ensure_ascii=False)
         )
+        if len(prompt.encode("utf-8")) > 120_000:
+            prompt = prompt.encode("utf-8")[:120_000].decode("utf-8", errors="ignore")
         env = dict(os.environ)
         # Use the user-authorized agy CLI login. Do not forward unrelated API secrets to workers.
         for key in list(env):
