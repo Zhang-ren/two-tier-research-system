@@ -487,6 +487,12 @@ class AgyWorker:
             else:
                 dsh_err_msg = f"dsh_exit={dsh_proc.returncode}, reason={dsh_reason}"
             if dsh_ok:
+                # Mirror dsh logs to standard output.json / stderr.log expected by engine.curate()
+                (directory / "output.json").write_text(raw_dsh, encoding="utf-8")
+                (directory / "stderr.log").write_text(
+                    (directory / "dsh_stderr.log").read_text(encoding="utf-8", errors="replace"),
+                    encoding="utf-8",
+                )
                 finished = time.time()
                 metadata = {
                     "call_id": call_id, "role": role, "started": started, "finished": finished,

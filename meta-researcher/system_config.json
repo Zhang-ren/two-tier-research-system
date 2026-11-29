@@ -78,7 +78,7 @@
   },
   "paths": {
     "loop_bin": "/home/data3/zr/code/rPPG_MER/research_proj/loop-research-agy/.venv/bin/loop-research",
-    "agy_bin": "/home/data3/zr/.local/bin/agy",
+    "agy_bin": "/home/data3/zr/opt/agy-runtime/bin/agy",
     "harness_dir": "/home/data3/zr/code/rPPG_MER/mmme_frozen_harness",
     "experiment_python": "/home/data3/zr/anaconda3/bin/python"
   }

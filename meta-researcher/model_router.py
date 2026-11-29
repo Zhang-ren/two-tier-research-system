@@ -49,6 +49,9 @@ FAILOVER_PATTERNS = (
     "unavailable",
     "code 503",
     "no capacity available",
+)
+
+TIMEOUT_PATTERNS = (
     "deadline_exceeded",
     "print_timeout",
 )
@@ -66,6 +69,11 @@ def provider_bucket(model: str) -> str:
 def is_failover_error(text: str) -> bool:
     low = (text or "").lower()
     return any(pat in low for pat in FAILOVER_PATTERNS)
+
+
+def is_timeout_error(text: str) -> bool:
+    low = (text or "").lower()
+    return any(pat in low for pat in TIMEOUT_PATTERNS)
 
 
 def parse_reset_seconds(text: str, default_seconds: int = 1800) -> int:
@@ -179,11 +187,12 @@ def run_agy_with_failover(
             return proc, model, attempts
 
         failover = is_failover_error(combined_err)
+        timed_out = is_timeout_error(combined_err)
         attempts.append({
             "model": model,
             "returncode": proc.returncode,
             "latency_s": dt,
-            "status": "failover_error" if failover else "hard_error",
+            "status": "failover_error" if failover else ("timeout_error" if timed_out else "hard_error"),
             "error_tail": combined_err.strip()[-240:],
         })
         if failover:
@@ -195,6 +204,13 @@ def run_agy_with_failover(
                 flush=True,
             )
             # Skip any remaining models in the same cooled bucket
+            continue
+        if timed_out:
+            print(
+                f"[model_router] stage={stage} model={model} hit print/deadline timeout ({dt}s) -> "
+                f"failing over without cooling {provider_bucket(model)}...",
+                flush=True,
+            )
             continue
         # Non-quota/capacity error: stop failing over so real bugs surface immediately
         break

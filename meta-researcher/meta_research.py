@@ -78,7 +78,7 @@ class ParadigmProposal(Strict):
     feature_source: str = Field(min_length=10, max_length=1000)
     model_architecture: str = Field(min_length=10, max_length=1500)
     training_strategy: str = Field(min_length=10, max_length=1500)
-    tunable_axes: list[str] = Field(min_length=3, max_length=8)
+    tunable_axes: list[str] = Field(min_length=2, max_length=8)
     falsification_criteria: str = Field(min_length=15, max_length=1000)
     estimated_runtime: str = Field(min_length=3, max_length=120)
     execution_stages: list[ExecutionStage] = Field(min_length=2, max_length=5)
@@ -90,7 +90,7 @@ class SurveyProposal(Strict):
     diagnosis_of_past_failures: str = Field(min_length=20, max_length=3000)
     hardware_scheduling_strategy: str = Field(min_length=20, max_length=1500)
     literature_survey: list[LiteratureReference] = Field(min_length=4, max_length=8)
-    paradigms: list[ParadigmProposal] = Field(min_length=3, max_length=5)
+    paradigms: list[ParadigmProposal] = Field(min_length=3, max_length=8)
     research_questions_for_user: list[str] = Field(min_length=2, max_length=5)
 
 
@@ -354,8 +354,8 @@ def cmd_revise(goal_path: Path, workspace: Path, feedback_path: Path | None = No
         "preference, and final-performance goal.\n"
         "2. Formulate a concrete `hardware_scheduling_strategy` tailored to `detected_hardware` (CPU threads, RAM, "
         "multi-GPU parallel assignment) showing how CPU preprocessing overlaps with dual-GPU training.\n"
-        "3. For EVERY direction, provide 2-4 realistic `execution_stages` (`cpu` / `gpu` / `cpu+gpu`, `estimated_minutes`, "
-        "`can_overlap_with_other_paradigms`, `detail`) AND fill `agent_response_to_feedback` directly addressing the "
+        "3. CRITICAL: NEVER leave `execution_stages` empty! For EVERY direction, you MUST provide 2-4 non-empty `execution_stages` (`stage_name`, `resource`: `cpu` / `gpu` / `cpu+gpu`, `estimated_minutes`, "
+        "`can_overlap_with_other_paradigms`, `detail`), 2-6 `tunable_axes`, AND fill `agent_response_to_feedback` directly addressing the "
         "user's Q1-Q4 answers and comments.\n"
         "4. Update `research_questions_for_user` to only 2-3 brief final confirmation checks before sign-off.\n"
         "Return ONLY valid JSON matching the schema.\n\n"
@@ -526,13 +526,15 @@ def cmd_build(workspace: Path, paradigm_id: str, goal_path: Path, *, timeout: in
     return repo_dir
 
 
-def cmd_repair_build(workspace: Path, paradigm_id: str, stderr_text: str, *, timeout: int = 300) -> None:
+def cmd_repair_build(workspace: Path, paradigm_id: str, stderr_text: str, *, timeout: int = 420) -> None:
     repo_dir = (workspace / "paradigms" / paradigm_id).resolve()
     repair_prompt = (
         f"You are repairing a freshly built paradigm repository at `{repo_dir}` whose baseline `loop-research init` failed.\n"
         f"ONLY edit files inside `{repo_dir}`. NEVER touch `{HARNESS_DIR}` or `/home/data3/zr/code/rPPG_MER/ABPN`.\n"
-        f"Baseline stderr traceback:\n{stderr_text[-3000:]}\n\n"
-        f"Fix the bug, commit your fix to git in `{repo_dir}`, and verify `smoke_check.py` passes."
+        f"If the failure is a timeout (e.g. >1800s), optimize training efficiency (e.g., batch size, fewer redundant inner-loop epochs/seeds, or vectorized GPU batching) so full 9-fold LOSO finishes comfortably within <300s without sacrificing LOSO strictness.\n"
+        f"IMPORTANT EXECUTION CONSTRAINT: Do NOT run full 9-fold `run_spotting.py` or leave any background process running inside this repair turn (that triggers print_timeout). Only inspect/edit files, run `smoke_check.py` (<15s) synchronously, `git add` & `git commit` your fix in `{repo_dir}`, and reply briefly so `loop-research init` can run the full 9-fold evaluation next.\n"
+        f"Init diagnostic logs:\n{stderr_text[-3000:]}\n\n"
+        f"Fix the issue (or review & commit any pending uncommitted repair edits if already sound), verify `smoke_check.py` passes, commit to git in `{repo_dir}`, and exit immediately."
     )
     proc, actual_model, _ = run_agy_with_failover(
         stage="repair",
@@ -588,11 +590,25 @@ def cmd_execute(
         for attempt in range(3):
             if run_dir.exists() and not (run_dir / "state.json").is_file():
                 shutil.rmtree(run_dir)
-            init_proc = subprocess.run([str(LOOP_BIN), "init", str(spec_path), str(run_dir)], env=env, check=False)
+            init_proc = subprocess.run(
+                [str(LOOP_BIN), "init", str(spec_path), str(run_dir)],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            if init_proc.stdout:
+                print(init_proc.stdout, flush=True)
+            if init_proc.stderr:
+                print(init_proc.stderr, flush=True)
             if init_proc.returncode == 0:
                 break
             err_log = run_dir / "baseline-logs" / "command.stderr.log"
-            err_text = err_log.read_text(encoding="utf-8", errors="replace") if err_log.is_file() else "init failed"
+            out_log = run_dir / "baseline-logs" / "command.stdout.log"
+            parts = [
+                f"init_stdout:\n{(init_proc.stdout or '')[-1500:]}",
+                f"init_stderr:\n{(init_proc.stderr or '')[-1500:]}",
+                f"baseline_stdout_tail:\n{out_log.read_text(encoding='utf-8', errors='replace')[-1500:] if out_log.is_file() else ''}",
+                f"baseline_stderr_tail:\n{err_log.read_text(encoding='utf-8', errors='replace')[-1500:] if err_log.is_file() else ''}",
+            ]
+            err_text = "\n---\n".join(p for p in parts if p.strip())
             if attempt < 2:
                 print(f"=== TIER-2 AUTO-REPAIRING {paradigm_id} (attempt {attempt + 1}) ===", flush=True)
                 cmd_repair_build(workspace, paradigm_id, err_text)
