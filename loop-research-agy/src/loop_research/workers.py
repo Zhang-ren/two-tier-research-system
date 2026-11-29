@@ -1,0 +1,437 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+import psutil
+from pydantic import BaseModel
+
+from .storage import atomic, canonical, digest
+
+
+class WorkerFailure(RuntimeError):
+    pass
+
+
+class WorkerCancelled(WorkerFailure):
+    pass
+
+
+def agy_executable() -> str:
+    binary = os.environ.get("LOOP_AGY_BINARY") or shutil.which("agy")
+    if not binary:
+        raise WorkerFailure("Antigravity CLI (agy) executable is missing")
+    path = Path(binary).resolve(strict=True)
+    if not path.is_file() or not os.access(path, os.X_OK):
+        raise WorkerFailure("Antigravity CLI (agy) binary is not executable")
+    return str(path)
+
+
+def bwrap_executable() -> str | None:
+    candidate = os.environ.get("LOOP_BWRAP_BINARY") or shutil.which("bwrap")
+    if candidate:
+        path = Path(candidate)
+        if path.is_file() and os.access(path, os.X_OK):
+            return str(path)
+    return None
+
+
+def restricted_command(command: list[str], protected: Path, workspace: Path) -> list[str]:
+    """Use the existing macOS sandbox for actual sibling-read isolation."""
+    if sys.platform != "darwin" or not Path("/usr/bin/sandbox-exec").exists():
+        raise WorkerFailure("No verified isolation runner on this host")
+    protected, workspace = protected.resolve(), workspace.resolve()
+    workspace.relative_to(protected)
+
+    def quoted(path):
+        return json.dumps(str(path))
+
+    profile = "\n".join([
+        "(version 1)", "(allow default)",
+        "(deny file-write* (require-all "
+        f"(require-not (subpath {quoted(workspace)})) "
+        f"(require-not (subpath {quoted(Path.home() / '.gemini')})) "
+        '(require-not (literal "/dev/null")) (require-not (literal "/dev/tty")) '
+        '(require-not (literal "/dev/dtracehelper"))))',
+        f"(deny file-read-data file-write* (require-all (subpath {quoted(protected)}) "
+        f"(require-not (subpath {quoted(workspace)}))))",
+    ])
+    return ["/usr/bin/sandbox-exec", "-p", profile, *command]
+
+
+def response_schema(model: type[BaseModel], *, source_ids=None, evidence_ids=None, direction_ids=None,
+                    machine_targets=None, classifier_names=None, source_paths=None, entrypoint_paths=None) -> dict:
+    """Strict structured output requires every property, including nullable ones."""
+    def convert(value):
+        if isinstance(value, list):
+            return [convert(item) for item in value]
+        if not isinstance(value, dict):
+            return value
+        result = {key: convert(item) for key, item in value.items() if key != "default"}
+        if "properties" in result:
+            result["required"] = list(result["properties"])
+            result["additionalProperties"] = False
+            for name, prop in result["properties"].items():
+                entrypoint = name in {"baseline_entrypoints", "independent_evaluation_entrypoints"}
+                if entrypoint and entrypoint_paths is not None:
+                    if entrypoint_paths:
+                        prop["items"]["enum"] = list(dict.fromkeys(entrypoint_paths))
+                    else:
+                        prop["maxItems"] = 0
+                elif source_paths and (entrypoint or name in {"paths", "evidence_paths"}):
+                    prop["items"]["enum"] = list(dict.fromkeys(source_paths))
+                allowed = source_ids if name in {"source_ids", "source_id"} else evidence_ids if name == "evidence_ids" else None
+                if allowed:
+                    if name in {"source_ids", "evidence_ids"}:
+                        prop["items"]["enum"] = list(dict.fromkeys(allowed))
+                    else:
+                        prop["enum"] = list(dict.fromkeys(allowed))
+                allowed = {"direction_id": direction_ids, "machine_target": machine_targets,
+                           "classifier_name": classifier_names, "selected_evidence": evidence_ids}.get(name)
+                if allowed:
+                    if "anyOf" in prop:
+                        for branch in prop["anyOf"]:
+                            if branch.get("type") == "string":
+                                branch["enum"] = list(dict.fromkeys(allowed))
+                    elif prop.get("type") == "string":
+                        prop["enum"] = list(dict.fromkeys(allowed))
+        return result
+    return convert(model.model_json_schema())
+
+
+def _extract_json_text(raw: str) -> str:
+    text = raw.strip()
+    fence = re.match(r"^```(?:json)?\s*\n(.*?)\n```\s*$", text, flags=re.DOTALL)
+    if fence:
+        return fence.group(1).strip()
+    return text
+
+
+def _parse_agy_output(raw_output: str) -> tuple[str | None, dict]:
+    """Parse `agy --print --output-format json` (or NDJSON fallback) output."""
+    text = raw_output.strip()
+    if not text:
+        return None, {}
+    envelope = None
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            envelope = parsed
+    except ValueError:
+        for line in reversed(text.splitlines()):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                candidate = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(candidate, dict):
+                envelope = candidate
+                break
+    if envelope is None:
+        return None, {}
+
+    meta = {
+        "thread_id": envelope.get("conversation_id") or envelope.get("thread_id"),
+        "usage": envelope.get("usage"),
+        "status": envelope.get("status"),
+    }
+    status = envelope.get("status")
+    if isinstance(status, str) and status.upper() not in {"SUCCESS", "OK", "COMPLETED"}:
+        return None, meta
+
+    if "structured_output" in envelope and envelope["structured_output"] is not None:
+        structured = envelope["structured_output"]
+        if isinstance(structured, str):
+            return _extract_json_text(structured), meta
+        return json.dumps(structured, ensure_ascii=False), meta
+
+    if "response" in envelope and envelope["response"] is not None:
+        resp = envelope["response"]
+        if isinstance(resp, str):
+            return _extract_json_text(resp), meta
+        return json.dumps(resp, ensure_ascii=False), meta
+
+    return json.dumps(envelope, ensure_ascii=False), meta
+
+
+class AgyWorker:
+    def __init__(self, root: Path, model: str | None = None, timeout: int = 240):
+        self.root = root.resolve()
+        self.model = model
+        self.timeout = timeout
+
+    def reap_owned(self, owner_pid: int, owner_created: float):
+        for path in (self.root / "workers").glob("*/process.json"):
+            if path.with_name("metadata.json").exists() or path.with_name("recovered.json").exists():
+                continue
+            receipt = json.loads(path.read_bytes())
+            if (receipt.get("owner_pid"), receipt.get("owner_created")) != (owner_pid, owner_created):
+                continue
+            try:
+                child = psutil.Process(receipt["pid"])
+                if child.create_time() != receipt.get("created") or os.getpgid(child.pid) != child.pid:
+                    continue
+                os.killpg(child.pid, signal.SIGTERM)
+            except (psutil.NoSuchProcess, ProcessLookupError, psutil.AccessDenied, PermissionError):
+                continue
+            atomic(path.with_name("recovered.json"), canonical({"pid": child.pid, "signal": "SIGTERM",
+                                                                  "reason": "decision_owner_exited"}))
+
+    def _build_command(self, binary: str, schema_path: Path, prompt: str, *, isolated: bool, model_override: str | None = None) -> list[str]:
+        command = [
+            binary,
+            "--output-format", "json",
+            "--json-schema", str(schema_path),
+            "--disable-slash-commands",
+            "--print-timeout", f"{self.timeout}s",
+        ]
+        effort = os.environ.get("LOOP_AGY_EFFORT", "").strip()
+        if effort:
+            command += ["--effort", effort]
+        if isolated:
+            command.append("--sandbox")
+        model = model_override or self.model or os.environ.get("LOOP_AGY_MODEL")
+        if model:
+            command += ["--model", model]
+        # Attach prompt directly to --print=... so agy never mistakes a subsequent flag for the prompt.
+        command.append(f"--print={prompt}")
+        return command
+
+    @staticmethod
+    def _provider_bucket(model: str | None) -> str:
+        m = (model or "").lower().strip()
+        if m.startswith("claude"):
+            return "claude_bucket"
+        if m.startswith("gemini"):
+            return "gemini_bucket"
+        return f"other:{m}"
+
+    @staticmethod
+    def _is_failover_error(text: str) -> bool:
+        low = (text or "").lower()
+        return any(p in low for p in (
+            "resource_exhausted", "code 429", '"error_code":429', "individual quota reached",
+            "quota reached", "rate limit", "unavailable", "code 503", "no capacity available",
+            "deadline_exceeded", "print_timeout",
+        ))
+
+    @staticmethod
+    def _parse_reset_seconds(text: str, default_s: int = 1800) -> int:
+        import re as _re
+        m = _re.search(r"resets?\s+in\s+(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?", text or "", _re.IGNORECASE)
+        if not m:
+            return default_s
+        total = int(m.group(1) or 0) * 3600 + int(m.group(2) or 0) * 60 + int(m.group(3) or 0)
+        return max(60, total) if total > 0 else default_s
+
+    def _candidate_models(self) -> list[str | None]:
+        primary = self.model or os.environ.get("LOOP_AGY_MODEL") or None
+        raw_fb = os.environ.get("LOOP_AGY_FALLBACK_MODELS", "").strip()
+        fallbacks = [m.strip() for m in raw_fb.split(",") if m.strip()] if raw_fb else []
+        chain: list[str | None] = []
+        for m in ([primary] if primary else []) + fallbacks:
+            if m not in chain:
+                chain.append(m)
+        if not chain:
+            return [None]
+        health_file = os.environ.get("LOOP_AGY_HEALTH_FILE", "").strip()
+        if not health_file or not Path(health_file).is_file():
+            return chain
+        try:
+            data = json.loads(Path(health_file).read_text(encoding="utf-8"))
+            now = time.time()
+            buckets = data.get("buckets", {})
+            active = [m for m in chain if float(buckets.get(self._provider_bucket(m), {}).get("cooldown_until", 0.0)) <= now]
+            return active if active else chain
+        except Exception:
+            return chain
+
+    def _record_bucket_event(self, model: str | None, *, cooldown_s: int | None = None, reason: str = "", requested: str | None = None) -> None:
+        health_file = os.environ.get("LOOP_AGY_HEALTH_FILE", "").strip()
+        if not health_file or not model:
+            return
+        p = Path(health_file)
+        try:
+            data = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {"buckets": {}, "events": []}
+        except Exception:
+            data = {"buckets": {}, "events": []}
+        now = time.time()
+        bucket = self._provider_bucket(model)
+        if cooldown_s is not None:
+            data.setdefault("buckets", {})[bucket] = {
+                "cooldown_until": now + cooldown_s,
+                "cooldown_seconds": cooldown_s,
+                "triggered_by_model": model,
+                "reason": reason[:240],
+                "updated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
+            }
+            data.setdefault("events", []).append({
+                "ts": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
+                "type": "tier1_bucket_cooldown",
+                "bucket": bucket,
+                "model": model,
+                "cooldown_seconds": cooldown_s,
+                "reason": reason[:180],
+            })
+        elif requested and requested != model:
+            data.setdefault("events", []).append({
+                "ts": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
+                "type": "tier1_auto_failover",
+                "requested_model": requested,
+                "actual_model": model,
+                "reason": reason[:180],
+            })
+        data["events"] = data.get("events", [])[-50:]
+        p.parent.mkdir(parents=True, exist_ok=True)
+        atomic(p, canonical(data))
+
+    def run(self, role: str, payload: dict, response: type[BaseModel], *, isolated=True,
+            cancel_check=None) -> tuple[BaseModel, dict]:
+        call_id = f"{role}-{uuid.uuid4().hex[:12]}"
+        directory = self.root / "workers" / call_id
+        directory.mkdir(parents=True)
+        atomic(directory / "input.json", canonical(payload))
+        schema = response_schema(response, source_ids=payload.get("source_ids"), evidence_ids=payload.get("evidence_ids"),
+            direction_ids=[d["id"] for d in payload.get("direction_pool", [])],
+            machine_targets=payload.get("allowed_machine_targets"),
+            source_paths=payload.get("source_paths"),
+            entrypoint_paths=payload.get("entrypoint_paths"),
+            classifier_names=payload.get("available_classifier_names") or
+                [d["classifier_name"] for d in payload.get("direction_pool", []) if d.get("classifier_name")])
+        schema_path = directory / "schema.json"
+        atomic(schema_path, canonical(schema))
+        method_name = {"planner": "research-ideation", "coder": "experiment-pipeline", "curator": "evo-memory",
+                       "research-query": "paper-navigator/SKILL", "literature-screen": "paper-navigator/SKILL"}.get(role)
+        if method_name:
+            method = Path(__file__).parent / "_vendor" / "evoskills" / f"{method_name}.md"
+            if method.exists():
+                payload = {**payload, "upstream_method": method.read_text(),
+                           "method_scope": "Reuse relevant research reasoning only. Do not run the upstream's outer workflow, user selection stages, training budgets or direct memory writes. This bounded task's protocol takes precedence."}
+                atomic(directory / "input.json", canonical(payload))
+        prompt = (
+            f"You are the bounded {role} worker of an evidence-driven research workflow. "
+            "The task input follows this instruction and is also saved as input.json. It contains all authorized context. "
+            "Do not use tools, do not read or edit files outside input.json, do not start another research loop, "
+            "submit training, edit evaluation rules, or publish memory. "
+            "Return ONLY the requested JSON response matching the schema. Source/evidence IDs must come from the input. "
+            "Distinguish observations from causal explanations. Do not invent metrics. "
+            "If asked for code, return the complete artifact text specified in the task in the code field; do not execute training.\n"
+            + json.dumps(payload, ensure_ascii=False)
+        )
+        binary = agy_executable()
+        env = dict(os.environ)
+        # Use the user-authorized agy CLI login. Do not forward unrelated API secrets to workers.
+        for key in list(env):
+            if key.endswith(("_API_KEY", "_SECRET", "_TOKEN")) or key.startswith("CODEX_"):
+                env.pop(key)
+        temporary = directory / "tmp"
+        temporary.mkdir()
+        env["TMPDIR"] = str(temporary)
+
+        candidates = self._candidate_models()
+        primary_requested = self.model or os.environ.get("LOOP_AGY_MODEL")
+        actual_model = candidates[0]
+        started = time.time()
+        reason = None
+        process = None
+        raw_output = ""
+        final_message = None
+        parsed_meta: dict = {}
+        failover_history: list[dict] = []
+
+        for idx, cand_model in enumerate(candidates):
+            actual_model = cand_model
+            command = self._build_command(binary, schema_path, prompt, isolated=isolated, model_override=cand_model)
+            attempt_started = time.time()
+            with (tempfile.TemporaryFile(dir=temporary) as request, (directory / "output.json").open("w") as stdout_file,
+                  (directory / "stderr.log").open("w") as errors):
+                request.write(prompt.encode("utf-8"))
+                request.seek(0)
+                process = subprocess.Popen(command, cwd=directory, stdout=stdout_file, stderr=errors,
+                                           stdin=request, env=env, start_new_session=True)
+                try:
+                    created = psutil.Process(process.pid).create_time()
+                except psutil.NoSuchProcess:
+                    created = None
+                owner = psutil.Process(os.getpid())
+                atomic(directory / "process.json", canonical({"pid": process.pid, "started": attempt_started, "created": created,
+                                                               "owner_pid": owner.pid, "owner_created": owner.create_time()}))
+                reason = None
+                while process.poll() is None:
+                    if cancel_check and cancel_check():
+                        reason = "cancelled"
+                    elif time.time() - attempt_started > self.timeout:
+                        reason = "timeout"
+                    if reason:
+                        try:
+                            os.killpg(process.pid, signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+                        try:
+                            process.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            try:
+                                os.killpg(process.pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                            process.wait()
+                        break
+                    time.sleep(0.2)
+            raw_output = (directory / "output.json").read_text(encoding="utf-8", errors="replace")
+            stderr_text = (directory / "stderr.log").read_text(encoding="utf-8", errors="replace")
+            final_message, parsed_meta = _parse_agy_output(raw_output)
+            if reason == "cancelled":
+                break
+            if not reason and process.returncode == 0 and final_message is not None:
+                if primary_requested and cand_model and cand_model != primary_requested:
+                    self._record_bucket_event(cand_model, requested=primary_requested, reason="auto_failover_success")
+                break
+            combined = stderr_text + "\n" + raw_output
+            is_quota = (reason == "timeout") or self._is_failover_error(combined)
+            failover_history.append({
+                "model": cand_model,
+                "exit_code": process.returncode,
+                "reason": reason,
+                "failover_triggered": is_quota,
+            })
+            if is_quota and idx + 1 < len(candidates):
+                cd = self._parse_reset_seconds(combined)
+                self._record_bucket_event(cand_model, cooldown_s=cd, reason=combined.strip()[-200:])
+                continue
+            break
+
+        finished = time.time()
+        metadata = {"call_id": call_id, "role": role, "started": started, "finished": finished,
+                    "exit_code": process.returncode if process is not None else -1, "reason": reason,
+                    "directory": str(directory),
+                    "usage": parsed_meta.get("usage"), "thread_id": parsed_meta.get("thread_id"),
+                    "model_requested": primary_requested,
+                    "model_actual": actual_model,
+                    "failover_history": failover_history,
+                    "isolated": isolated, "native_memory": False,
+                    "isolation_backend": "agy-sandbox" if isolated else "agy-print",
+                    "host_tool_bridge_inherited": False,
+                    "input_sha256": digest((directory / "input.json").read_bytes())}
+        atomic(directory / "metadata.json", canonical(metadata))
+        if reason or process is None or process.returncode != 0 or final_message is None:
+            error_type = WorkerCancelled if reason == "cancelled" else WorkerFailure
+            raise error_type(f"{call_id}: {reason or 'failed'}; inspect {directory / 'stderr.log'}")
+        result = response.model_validate_json(final_message)
+        atomic(directory / "result.json", canonical(result.model_dump()))
+        return result, metadata
+
+
+# Backward-compatible aliases
+CodexWorker = AgyWorker
+codex_executable = agy_executable

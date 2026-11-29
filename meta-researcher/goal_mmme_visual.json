@@ -1,0 +1,33 @@
+{
+  "project_key": "rppg-mer-visual-spotting",
+  "shared_memory_dir": "/home/data3/zr/code/rPPG_MER/research_proj/shared_kb_rppg_mer",
+  "high_level_goal": "Establish a reliable pure-visual long-video micro-expression onset/offset spotting paradigm on the frozen MMME 9-subject / 46-video / 37-event LOSO benchmark (surpassing the historical TV-L1 baseline of 9 TP / 86 FP / F1=0.13636 toward TP >= 11, FP <= 95, F1 >= 0.18, threshold05_f1 >= 0.1772), before introducing rPPG physiological fusion in a later phase.",
+  "global_frozen_harness": "/home/data3/zr/code/rPPG_MER/mmme_frozen_harness/harness.py",
+  "hardware": {
+    "gpus": "2x NVIDIA GeForce GTX 1080 Ti (11 GB each)",
+    "python": "/home/data3/zr/anaconda3/bin/python (PyTorch 1.8.0 + CUDA 10.2 + OpenCV 4.6 + SciPy)"
+  },
+  "available_local_assets": [
+    "/tmp/abpn_visual_20261105_frames/*.npy (46 cached 320x320 uint8 grayscale face videos, 75,589 frames total)",
+    "/home/data3/zr/code/rPPG_MER/ABPN/visual_optimization_20261105/output/features/*.npz (per-video time, valid, known, labels, and cached dense TV-L1 / optical-flow features)",
+    "/home/data3/zr/code/rPPG_MER/SpotFormer (existing SpotFormer multi-scale spatio-temporal transformer codebase and MMME reproduction features in SpotFormer/mmme_reproduction/output/features/)",
+    "/home/data3/zr/code/rPPG_MER/ABPN/mae_temporal_spotting_20261117/output/features/*.npz (frozen MAE-DFER PT/PC/RT 512-dim features, already proven insufficient alone)"
+  ],
+  "historically_refuted_paradigms": [
+    "Frozen MAE-DFER 512-dim features + linear/TCN/Attn/norm/rank downstream heads (5-round V3 run maxed out at 1/37 TP, F1=0.0148; 160x160 spatial pooling erases 1-2px micro-motion)",
+    "Pure Sup/CE contrastive learning + VICReg on cached 1D features",
+    "Naive random background expansion (17% -> 95%)",
+    "Video-level subject adversarial GRL",
+    "111-dim hand-crafted candidate pattern logistic regression (5/37 TP, F1=0.0709)",
+    "FCAT long-window (200-frame) optical flow curve + initial crop adjustment (0/37 TP)",
+    "Pointwise boundary distance regression head on frozen visual features (9 -> 7 TP)",
+    "Curve-adaptive boundary stretch decoding (no new TP)",
+    "DecFlow learned facial motion decomposition F/E (3/37 TP, F1=0.048)"
+  ],
+  "strict_scientific_constraints": [
+    "Pure visual modality ONLY in this phase (no rPPG/ECG/EEG/PPG inputs).",
+    "Strict 9-fold LOSO subject isolation: held-out subject must never enter feature normalization stats, duration estimation, threshold selection, or model fitting.",
+    "All evaluations must go through /home/data3/zr/code/rPPG_MER/mmme_frozen_harness/harness.py.",
+    "Track TP + FP + ignored = 138 conservation; never claim FP reduction caused by pushing predictions into the ignored unknown zone."
+  ]
+}

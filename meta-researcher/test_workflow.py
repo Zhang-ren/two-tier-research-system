@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Unit tests for the Human-in-the-Loop Meta-Researcher workflow, hardware profiler, Gantt board, and approval gate."""
+from __future__ import annotations
+
+import json
+import tempfile
+from pathlib import Path
+
+import meta_research as mr
+from review_board import render_review_board
+
+
+def test_workflow_with_gantt_and_sop() -> None:
+    root = Path("/home/data3/zr/code/rPPG_MER")
+    assert (root / "AGENTS.md").is_file(), "Missing root AGENTS.md"
+    assert (root / ".agents/skills/research-pm-supervisor/SKILL.md").is_file(), "Missing SOP SKILL.md"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        ws = Path(tmp) / "ws"
+        ws.mkdir()
+
+        # 1. Hardware probe
+        hw = mr.probe_hardware(ws)
+        assert hw["cpu_threads"] >= 1
+        assert (ws / "hardware_profile.json").is_file()
+
+        # 2. Hard approval gate must block when unapproved
+        blocked = False
+        try:
+            mr.require_approval(ws, "dir_a")
+        except RuntimeError as exc:
+            blocked = "APPROVAL_GATE_BLOCKED" in str(exc)
+        assert blocked, "Approval gate failed to block unapproved workspace"
+
+        # 3. Draft with execution_stages + render Gantt HTML board
+        draft = {
+            "diagnosis_of_past_failures": "Dense frozen embeddings lose 1-2px micro-motion.",
+            "hardware_scheduling_strategy": "Overlap CPU strain extraction with dual-GPU training.",
+            "literature_survey": [
+                {
+                    "paper_title": "SpotFormer (ACMMM 2023)",
+                    "venue_year": "ACM MM 2023",
+                    "benchmark_setting": "CAS(ME)^2 / SAMM-LV",
+                    "core_method": "Multi-scale ROI optical flow transformer",
+                    "relevance_and_risk_for_our_project": "Overfits when only 37 events exist",
+                }
+            ],
+            "paradigms": [
+                {
+                    "id": "dir_a",
+                    "title": "Direction A",
+                    "paradigm_family": "Physics Strain",
+                    "paper_references": ["Liong et al. Optical Strain"],
+                    "core_hypothesis": "Strain invariants suppress rigid head motion.",
+                    "why_not_refuted": "Not tested with multi-scale wavelets.",
+                    "why_suitable_for_this_dataset": "Low-DoF fits 37 events.",
+                    "feature_source": "Optical strain tensor",
+                    "model_architecture": "Low-DoF ranker",
+                    "training_strategy": "Pairwise ranking",
+                    "tunable_axes": ["axis1", "axis2", "axis3"],
+                    "falsification_criteria": "F1 < 0.08 after 2 batches",
+                    "estimated_runtime": "~15m total",
+                    "execution_stages": [
+                        {"stage_name": "CPU 特征提取", "resource_type": "cpu", "estimated_minutes": 4.0, "can_overlap_with_other_paradigms": True, "detail": "12 threads"},
+                        {"stage_name": "GPU 9折训练", "resource_type": "gpu", "estimated_minutes": 10.0, "can_overlap_with_other_paradigms": True, "detail": "GTX 1080 Ti"},
+                    ],
+                    "priority": 2,
+                    "agent_response_to_feedback": "",
+                },
+                {
+                    "id": "dir_b",
+                    "title": "Direction B (to reject)",
+                    "paradigm_family": "3D CNN",
+                    "paper_references": ["LGSNet"],
+                    "core_hypothesis": "3D CNN learns raw pixel residuals.",
+                    "why_not_refuted": "Pixel space not tested.",
+                    "why_suitable_for_this_dataset": "Needs strong regularization.",
+                    "feature_source": "Raw grayscale frames",
+                    "model_architecture": "2.5D CNN",
+                    "training_strategy": "OHEM",
+                    "tunable_axes": ["axis1", "axis2", "axis3"],
+                    "falsification_criteria": "F1 < 0.05 after 2 batches",
+                    "estimated_runtime": "~40m total",
+                    "execution_stages": [
+                        {"stage_name": "CPU 帧缓存", "resource_type": "cpu", "estimated_minutes": 10.0, "can_overlap_with_other_paradigms": True, "detail": "12 threads"},
+                        {"stage_name": "GPU 2.5D CNN", "resource_type": "gpu", "estimated_minutes": 30.0, "can_overlap_with_other_paradigms": True, "detail": "GTX 1080 Ti"},
+                    ],
+                    "priority": 1,
+                    "agent_response_to_feedback": "",
+                },
+            ],
+            "research_questions_for_user": ["Q1: Prefer fast physics models or heavier CNNs?"],
+            "revision_number": 0,
+            "goal_file": "/home/data3/zr/code/rPPG_MER/research_proj/meta-researcher/goal_mmme_visual.json",
+        }
+        mr.atomic_json(ws / "proposal_draft.json", draft)
+        board = render_review_board(ws)
+        html_text = board.read_text(encoding="utf-8")
+        assert "computeSchedule" in html_text
+        assert "gantt-wrap" in html_text
+        assert "parallel_dual_gpu" in html_text
+        assert "CPU 特征提取" in html_text
+
+        # 4. User feedback + approval gate
+        mr.atomic_json(ws / "review_feedback.json", {
+            "ready_to_approve": True,
+            "parallel_mode": "parallel_dual_gpu",
+            "directions": {
+                "dir_a": {"decision": "approve", "priority": 1, "comment": "Focus on strain invariants"},
+                "dir_b": {"decision": "reject", "priority": 2, "comment": "Too heavy"},
+            },
+            "question_answers": {"q_1": "Prefer fast physics models first."},
+            "global_note": "Approved dir_a only.",
+        })
+        app = mr.cmd_approve(ws, approved_by="tester")
+        assert app["approved"] is True
+        assert app["approved_paradigm_ids"] == ["dir_a"]
+        assert app["parallel_mode"] == "parallel_dual_gpu"
+        mr.require_approval(ws, "dir_a")
+        blocked_b = False
+        try:
+            mr.require_approval(ws, "dir_b")
+        except RuntimeError as exc:
+            blocked_b = "APPROVAL_GATE_BLOCKED" in str(exc)
+        assert blocked_b
+
+        # 5. Bucket-level model failover test (429 on claude-opus cools ENTIRE claude_bucket -> skips sonnet -> routes directly to gemini-4-hydrogen-high)
+        import model_router as mrot
+        assert mrot.MODEL_CHAINS["survey"][0] == "gemini-4-hydrogen-high"
+        assert mrot.MODEL_CHAINS["build"] == ["claude-opus-5-5-medium", "gemini-4-hydrogen-high", "gemini-4-argon-medium"]
+        assert mrot.MODEL_CHAINS["tier1"] == ["claude-sonnet-5-5-medium", "gemini-4-argon-medium", "gemini-4-hydrogen-medium"]
+        assert mrot.parse_reset_seconds("Individual quota reached. Resets in 37m44s.") == 37 * 60 + 44
+        store = mrot.ModelHealthStore(ws / "model_health.json")
+        store.mark_bucket_cooldown("claude-opus-5-5-medium", "RESOURCE_EXHAUSTED (code 429)", 1200)
+        assert store.is_bucket_cooling("claude-opus-5-5-medium")[0] is True
+        assert store.is_bucket_cooling("claude-sonnet-5-5-medium")[0] is True  # shared claude_bucket!
+        assert store.is_bucket_cooling("gemini-4-hydrogen-high")[0] is False  # separate gemini_bucket!
+
+        print("ALL_UPGRADED_WORKFLOW_TESTS_PASSED")
+
+
+if __name__ == "__main__":
+    test_workflow_with_gantt_and_sop()

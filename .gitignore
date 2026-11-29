@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.egg-info/
+runs/
+workspace_*/
+.cache_*/
+mlflow.db
+mlartifacts/
+*.log
+.DS_Store
