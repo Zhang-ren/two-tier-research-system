@@ -2,7 +2,7 @@
 
 一套**完全领域无关（Domain-Agnostic）**、面向真实定量科研场景的 **人类在环双层自主科研系统（Human-in-the-Loop Two-Tier Autonomous Research System）**，结合 **Tier-2 战略层（`meta-researcher`）** 与 **Tier-1 战术层（美团 V3 完整复现引擎 `loop-research-agy` / `loop-research-deepseek`）**，并在仓库内提供可即插即用的 **BMAD 角色分离模板（`sop-and-rules/`）** 与 **双模式统一配置中心（`system_config.json`）**。
 
-> **开源许可**：本项目全部自研代码采用 **MIT License** 开源（见根目录 [LICENSE](./LICENSE)），**完全允许自由用于学术研究、个人项目与商业用途，支持自由修改与再分发**。内置的第三方依赖源码（`EvoScientist` / `EvoSkills`）保留其原有 Apache-2.0 协议（见各子目录 `THIRD_PARTY_NOTICES.md`）。
+> **开源许可**：本项目全部自研代码与文档采用 **CC BY-NC 4.0（知识共享署名-非商业性使用 4.0 国际许可协议）** 开源（见根目录 [LICENSE](./LICENSE)），**允许任何人自由用于学术研究、教学与个人非商业用途（需署名），未经授权禁止商业化使用**。内置的第三方依赖源码（`EvoScientist` / `EvoSkills`）保留其原有 Apache-2.0 协议（见各子目录 `THIRD_PARTY_NOTICES.md`）。
 
 ---
 
@@ -42,7 +42,7 @@ Stage E (audit)         ──▶ 可选冻结裁判校验 + 评测协议/零泄
 
 ```text
 .
-├── LICENSE                    # MIT 开源许可证（允许自由使用、修改与商业化）
+├── LICENSE                    # CC BY-NC 4.0 许可证（学术/个人免费使用与修改，禁止未经授权商业化）
 ├── meta-researcher/           # Tier-2 战略层：goal_template.json + system_config.json + survey/revise/approve/auto + 动态甘特图评审板
 ├── loop-research-agy/         # Tier-1 战术层：美团 V3 完整引擎（支持 pure_agy 与 hybrid_dsh 双模式）
 ├── loop-research-deepseek/    # Tier-1 战术层：DeepSeek API 独立后端移植版
@@ -85,5 +85,5 @@ $PY $META auto my_goal.json ./workspace_my_study --max-paradigms 4
 
 ## License
 
-- 本项目全部原创代码采用 **[MIT License](./LICENSE)** 开源，欢迎自由使用、修改、二次开发与分发。
+- 本项目全部原创代码与文档采用 **[CC BY-NC 4.0（Creative Commons Attribution-NonCommercial 4.0 International）](./LICENSE)** 许可协议：允许自由用于学术研究、学习、修改与署名再分发，**禁止未经授权的商业化使用**（如需商业授权请通过 GitHub 联系作者）。
 - 随附的第三方代码片段（`src/loop_research/_vendor/evo` 与 `src/loop_research/_vendor/evoskills`）分别遵循其上游 Apache License 2.0 协议，详见 [loop-research-agy/THIRD_PARTY_NOTICES.md](./loop-research-agy/THIRD_PARTY_NOTICES.md) 与 [loop-research-deepseek/THIRD_PARTY_NOTICES.md](./loop-research-deepseek/THIRD_PARTY_NOTICES.md)。
