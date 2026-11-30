@@ -45,7 +45,7 @@ DSH_FORBIDDEN_DIRECTION_ROLES = frozenset({
 
 
 def dsh_executable() -> str | None:
-    candidate = os.environ.get("LOOP_DSH_BINARY") or shutil.which("dsh") or "/home/data3/zr/.local/bin/dsh"
+    candidate = os.environ.get("LOOP_DSH_BINARY") or shutil.which("dsh") or str(Path.home() / ".local" / "bin" / "dsh")
     if candidate:
         path = Path(candidate)
         if path.is_file() and os.access(path, os.X_OK):

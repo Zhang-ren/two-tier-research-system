@@ -1,0 +1,29 @@
+{
+  "project_key": "my-research-project",
+  "project_title": "Replace with Your Research Topic (e.g., Time-Series Forecasting / Vision / NLP / Bio / Tabular ML)",
+  "research_objective": "Describe your high-level scientific goal, baseline score, target metric, and evaluation benchmark here.",
+  "entrypoint_script": "run_experiment.py",
+  "target_metric": "primary_score",
+  "metric_direction": "maximize",
+  "baseline_score": 0.70,
+  "target_score": 0.80,
+  "frozen_harness_dir": "",
+  "split_manifest_source": "",
+  "read_only_paths": [],
+  "shared_memory_dir": "./shared_research_memory",
+  "dataset_and_assets": {
+    "description": "Describe your dataset location, format, sample size, and any precomputed caches.",
+    "data_dir": "/path/to/your/dataset"
+  },
+  "evaluation_protocol": "Describe your exact validation protocol (e.g., 5-fold stratified CV, subject-independent LOSO, or train/val/test split) and strict zero-leakage rules.",
+  "builder_metric_guidance": "Define primary/secondary metrics, target floor, hard constraints, and paradigm_pivot_metric (e.g. primary_score >= 0.80, paradigm_pivot_floor: 0.65, paradigm_pivot_batches: 2).",
+  "hard_constraints": [
+    "No test-set or validation-fold leakage during preprocessing, feature selection, or threshold tuning.",
+    "All experiments must be reproducible across random seeds.",
+    "Never modify any read-only datasets or frozen evaluation harness."
+  ],
+  "known_refuted_approaches": [
+    "List approaches already tested and falsified so Tier-2 avoids repeating dead ends (leave empty for a fresh project)."
+  ],
+  "notes_for_survey": "Optional preferences: e.g., prefer low-DoF interpretable models, fast <5min per-run iterations, or specific model families."
+}

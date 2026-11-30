@@ -41,10 +41,41 @@ from model_router import DSH_DELEGATED_TIER1_ROLES, MODEL_CHAINS, run_agy_with_f
 from review_board import render_review_board, serve_review_board
 
 _SYS_CFG = load_system_config()
-LOOP_BIN = Path(_SYS_CFG["paths"]["loop_bin"])
-AGY_BIN = shutil.which("agy") or _SYS_CFG["paths"]["agy_bin"]
-HARNESS_DIR = Path(_SYS_CFG["paths"]["harness_dir"])
-EXPERIMENT_PYTHON = _SYS_CFG["paths"]["experiment_python"]
+_THIS_DIR = Path(__file__).resolve().parent
+
+
+def _resolve_loop_bin() -> Path:
+    configured = _SYS_CFG["paths"].get("loop_bin") or ""
+    if configured:
+        return Path(configured).expanduser()
+    found = shutil.which("loop-research")
+    if found:
+        return Path(found)
+    local_venv = _THIS_DIR.parent / "loop-research-agy" / ".venv" / "bin" / "loop-research"
+    if local_venv.is_file():
+        return local_venv
+    return Path("loop-research")
+
+
+def _resolve_agy_bin() -> str:
+    return shutil.which("agy") or (_SYS_CFG["paths"].get("agy_bin") or "agy")
+
+
+def _resolve_harness_dir(goal: dict | None = None) -> Path | None:
+    raw = (goal or {}).get("frozen_harness_dir") or _SYS_CFG["paths"].get("harness_dir") or ""
+    raw = str(raw).strip()
+    return Path(raw).expanduser().resolve() if raw else None
+
+
+def _resolve_experiment_python() -> str:
+    configured = (_SYS_CFG["paths"].get("experiment_python") or "").strip()
+    return configured or sys.executable
+
+
+LOOP_BIN = _resolve_loop_bin()
+AGY_BIN = _resolve_agy_bin()
+HARNESS_DIR = _resolve_harness_dir()
+EXPERIMENT_PYTHON = _resolve_experiment_python()
 
 
 class Strict(BaseModel):
@@ -148,15 +179,24 @@ def probe_hardware(workspace: Path | None = None) -> dict:
     return profile
 
 
-def verify_global_harness() -> dict:
-    """Ensure the global frozen MMME referee has zero tampering."""
+def verify_global_harness(goal: dict | None = None) -> dict:
+    """Optionally verify a user-configured frozen evaluation harness has zero tampering."""
+    hdir = _resolve_harness_dir(goal)
+    if hdir is None:
+        return {"status": "skipped_optional"}
+    harness_script = hdir / "harness.py"
+    if not harness_script.is_file():
+        return {"status": "skipped_no_script", "harness_dir": str(hdir)}
     proc = subprocess.run(
-        [sys.executable, str(HARNESS_DIR / "harness.py")],
+        [sys.executable, str(harness_script)],
         capture_output=True, text=True, check=False, timeout=30,
     )
-    if proc.returncode != 0 or "MMME_FROZEN_HARNESS_OK" not in proc.stdout:
+    if proc.returncode != 0:
         raise RuntimeError(f"Global frozen harness integrity check failed: {proc.stderr or proc.stdout}")
-    return json.loads((HARNESS_DIR / "harness_manifest.json").read_text())
+    manifest = hdir / "harness_manifest.json"
+    if manifest.is_file():
+        return json.loads(manifest.read_text(encoding="utf-8"))
+    return {"status": "ok", "harness_dir": str(hdir)}
 
 
 def load_shared_kb_summary(shared_kb_dir: Path | None) -> list[dict]:
@@ -194,6 +234,80 @@ def strict_schema(model: type[BaseModel]) -> dict:
             out["additionalProperties"] = False
         return out
     return convert(model.model_json_schema())
+
+
+def _repair_survey_execution_stages(structured: dict, raw_response: str = "") -> dict:
+    """Recover or backfill `execution_stages` if `--json-schema` emitted an empty list."""
+    paradigms = structured.get("paradigms")
+    if not isinstance(paradigms, list):
+        return structured
+    needs_fix = any(not isinstance(p, dict) or len(p.get("execution_stages") or []) < 2 for p in paradigms)
+    if not needs_fix:
+        return structured
+
+    recovered_by_idx: dict[int, list] = {}
+    recovered_by_id: dict[str, list] = {}
+    if isinstance(raw_response, str) and raw_response.strip():
+        dec = json.JSONDecoder()
+        pos = 0
+        n = len(raw_response)
+        while pos < n:
+            while pos < n and raw_response[pos] != "{":
+                pos += 1
+            if pos >= n:
+                break
+            try:
+                obj, end = dec.raw_decode(raw_response, pos)
+                pos = end
+            except json.JSONDecodeError:
+                pos += 1
+                continue
+            if isinstance(obj, dict) and isinstance(obj.get("paradigms"), list):
+                for idx, rp in enumerate(obj["paradigms"]):
+                    if not isinstance(rp, dict):
+                        continue
+                    stages = rp.get("execution_stages")
+                    if isinstance(stages, list) and len(stages) >= 2:
+                        recovered_by_idx[idx] = stages
+                        pid = rp.get("id") or (rp.get("name", "").split()[0] if isinstance(rp.get("name"), str) else "")
+                        if pid:
+                            recovered_by_id[pid] = stages
+
+    for idx, p in enumerate(paradigms):
+        if not isinstance(p, dict):
+            continue
+        stages = p.get("execution_stages")
+        if isinstance(stages, list) and len(stages) >= 2:
+            continue
+        pid = p.get("id", "")
+        cand = recovered_by_id.get(pid) or recovered_by_idx.get(idx)
+        if cand and len(cand) >= 2:
+            p["execution_stages"] = cand[:5]
+        else:
+            p["execution_stages"] = [
+                {
+                    "stage_name": "Data & Feature Preparation",
+                    "resource_type": "cpu",
+                    "estimated_minutes": 2.0,
+                    "can_overlap_with_other_paradigms": True,
+                    "detail": "Load datasets/caches and assemble fold-isolated features.",
+                },
+                {
+                    "stage_name": "Training & Cross-Validation",
+                    "resource_type": "cpu+gpu",
+                    "estimated_minutes": 5.0,
+                    "can_overlap_with_other_paradigms": True,
+                    "detail": "Run hyperparameter search and full evaluation protocol.",
+                },
+                {
+                    "stage_name": "Verification & Audit",
+                    "resource_type": "cpu",
+                    "estimated_minutes": 1.5,
+                    "can_overlap_with_other_paradigms": False,
+                    "detail": "Verify reproducibility, constraints, and zero-leakage invariants.",
+                },
+            ]
+    return structured
 
 
 def call_agy_structured(
@@ -241,6 +355,8 @@ def call_agy_structured(
         structured = json.loads(raw)
     elif isinstance(structured, str):
         structured = json.loads(structured)
+    if schema_model is SurveyProposal and isinstance(structured, dict):
+        structured = _repair_survey_execution_stages(structured, envelope.get("response", ""))
     validated = schema_model.model_validate(structured)
     return validated.model_dump()
 
@@ -454,43 +570,63 @@ def cmd_approve(workspace: Path, approved_by: str = "user", backend_mode: str | 
 
 def cmd_build(workspace: Path, paradigm_id: str, goal_path: Path, *, timeout: int = 900, skip_approval: bool = False) -> Path:
     require_approval(workspace, paradigm_id, skip_approval=skip_approval)
-    verify_global_harness()
     hw = probe_hardware(workspace)
     queue = json.loads((workspace / "paradigm_queue.json").read_text())
     goal = json.loads(goal_path.read_text(encoding="utf-8"))
+    verify_global_harness(goal)
     proposal = next((p for p in queue["paradigms"] if p["id"] == paradigm_id), None)
     if proposal is None:
         raise ValueError(f"Paradigm {paradigm_id!r} not found in paradigm_queue.json")
 
     repo_dir = (workspace / "paradigms" / paradigm_id).resolve()
     repo_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(HARNESS_DIR / "splits.json", repo_dir / "splits.json")
+    hdir = _resolve_harness_dir(goal)
+    split_src = goal.get("split_manifest_source") or (str(hdir / "splits.json") if hdir and (hdir / "splits.json").is_file() else "")
+    if split_src and Path(split_src).expanduser().is_file():
+        shutil.copy2(Path(split_src).expanduser(), repo_dir / "splits.json")
+
+    entry_script = goal.get("entrypoint_script", "run_experiment.py")
+    read_only = list(goal.get("read_only_paths") or [])
+    if hdir is not None:
+        read_only.append(str(hdir))
+    ro_clause = f" NEVER modify read-only paths: {read_only}." if read_only else ""
+    harness_clause = (
+        f"2. `{entry_script}` MUST import and invoke the frozen evaluation harness inside `{hdir}` to compute metrics and `fold_results`. Do NOT write a custom evaluator.\n"
+        if hdir is not None
+        else f"2. `{entry_script}` MUST implement a deterministic, leakage-free evaluator matching `evaluation_protocol` in the goal specification and write `metrics` and `fold_results`.\n"
+    )
+    eval_proto = goal.get("evaluation_protocol", "Follow the exact validation split and zero-leakage protocol defined in the goal JSON.")
+    metric_guidance = goal.get(
+        "builder_metric_guidance",
+        "matching goal targets (`target_metric`, `target_score`, `metric_direction`, hard limits, and `paradigm_pivot_metric` / `paradigm_pivot_floor` / `paradigm_pivot_batches: 2`)",
+    )
+    shared_mem = goal.get("shared_memory_dir") or str((workspace / "shared_research_memory").resolve())
+    project_key = goal.get("project_key", "research-project")
 
     builder_prompt = (
         f"You are the Tier-2 Autonomous Paradigm Builder. Build a clean, self-contained, Git-tracked experiment "
         f"repository inside `{repo_dir}` for the following USER-APPROVED strategic paradigm:\n\n"
         + json.dumps(proposal, ensure_ascii=False, indent=2)
+        + f"\n\nRESEARCH GOAL SPECIFICATION:\n{json.dumps(goal, ensure_ascii=False, indent=2)}"
         + f"\n\nHOST HARDWARE PROFILE:\n{json.dumps(hw, ensure_ascii=False, indent=2)}"
         + "\n\nHARD ENGINEERING & SCIENTIFIC REQUIREMENTS (NON-NEGOTIABLE):\n"
-        f"1. ONLY create/edit files inside `{repo_dir}`. NEVER modify `{HARNESS_DIR}` or `/home/data3/zr/code/rPPG_MER/ABPN`.\n"
-        f"2. `run_spotting.py` MUST import and call `{HARNESS_DIR}/harness.py`'s `evaluate_predictions(logits_by_file, smooth_window=...)` "
-        "to compute metrics and fold_results (add `sys.path.insert(0, '/home/data3/zr/code/rPPG_MER/mmme_frozen_harness')`). "
-        "Do NOT write a custom evaluator.\n"
-        f"3. `run_spotting.py` MUST read `LOOP_PARAMETERS`, `LOOP_SPLIT_MANIFEST`, `LOOP_METRICS`, `LOOP_SEED` from env, "
-        "respect `CUDA_VISIBLE_DEVICES` (use `cuda:0` when CUDA is available), enforce strict 9-fold LOSO subject isolation, "
+        f"1. ONLY create/edit files inside `{repo_dir}`.{ro_clause}\n"
+        + harness_clause
+        + f"3. `{entry_script}` MUST read `LOOP_PARAMETERS`, `LOOP_SPLIT_MANIFEST`, `LOOP_METRICS`, `LOOP_SEED` from env, "
+        f"respect `CUDA_VISIBLE_DEVICES` (use `cuda:0` when CUDA is available), strictly enforce `{eval_proto}`, "
         "and write `{\"metrics\": ..., \"fold_results\": ...}` to `LOOP_METRICS`.\n"
         f"4. Create `smoke_check.py` (reads `LOOP_PARAMETERS_JSON`, verifies inputs & 1-step forward pass in <15s).\n"
         f"5. Create `study_spec.json` for `loop-research-agy` with:\n"
         f"   - `command_experiment.repository = \"{repo_dir}\"`, `revision = \"HEAD\"`, "
-        f"`command = [\"{EXPERIMENT_PYTHON}\", \"run_spotting.py\"]`, `smoke_command = [\"{EXPERIMENT_PYTHON}\", \"smoke_check.py\"]`, `split_manifest = \"splits.json\"`\n"
-        f"   - `metrics` and `metric_policy`: {goal.get('builder_metric_guidance', 'matching goal targets (`f1 >= 0.18`, `tp >= 11`, hard limits `fp <= 95`, `threshold05_f1 >= 0.17721518987341772`), `paradigm_pivot_metric: \"f1\"`, `paradigm_pivot_floor: 0.05`, `paradigm_pivot_batches: 2`')}\n"
+        f"`command = [\"{EXPERIMENT_PYTHON}\", \"{entry_script}\"]`, `smoke_command = [\"{EXPERIMENT_PYTHON}\", \"smoke_check.py\"]`, `split_manifest = \"splits.json\"`\n"
+        f"   - `metrics` and `metric_policy`: {metric_guidance}\n"
         f"   - V3 settings: `max_batches: 3`, `max_experiments: 9`, `branches: 3`, `concurrency: 1`, `frontier_size: 4`, `pareto_frontier: true`, "
         f"`intervention_mode: \"coupled\"`, `coder_self_repair_attempts: 2`, `auto_apply_refutations: true`, `independent_review: true`, "
-        f"`project_key: \"{goal['project_key']}\"`, `shared_memory_dir: \"{goal['shared_memory_dir']}\"`.\n"
+        f"`project_key: \"{project_key}\"`, `shared_memory_dir: \"{shared_mem}\"`.\n"
         f"6. Initialize git in `{repo_dir}`, commit all files, and verify BOTH synchronously (<20s each):\n"
         f"   - `{LOOP_BIN} preflight {repo_dir}/study_spec.json` returns `status: ready`\n"
         f"   - `LOOP_PARAMETERS_JSON=<baseline> {EXPERIMENT_PYTHON} {repo_dir}/smoke_check.py` exits 0.\n"
-        "7. CRITICAL EXECUTION CONSTRAINT: NEVER launch background tasks or run full 9-fold `run_spotting.py` during build (that triggers print_timeout). Keep every shell command fast (<20s) and synchronous, commit cleanly, and reply with a short confirmation immediately."
+        f"7. CRITICAL EXECUTION CONSTRAINT: NEVER launch background tasks or run full `{entry_script}` during build (that triggers print_timeout). Keep every shell command fast (<20s) and synchronous, commit cleanly, and reply with a short confirmation immediately."
     )
     log_dir = workspace / "build_logs" / paradigm_id
     log_dir.mkdir(parents=True, exist_ok=True)
@@ -513,7 +649,7 @@ def cmd_build(workspace: Path, paradigm_id: str, goal_path: Path, *, timeout: in
     (log_dir / "stdout.json").write_text(proc.stdout, encoding="utf-8")
     (log_dir / "stderr.log").write_text(proc.stderr, encoding="utf-8")
     atomic_json(log_dir / "routing.json", {"stage": "build", "actual_model": actual_model, "attempts": attempts})
-    verify_global_harness()
+    verify_global_harness(goal)
     if proc.returncode != 0:
         raise RuntimeError(f"Builder agy failed on {actual_model} for {paradigm_id} (exit {proc.returncode}): {proc.stderr[:500]}")
     preflight = subprocess.run(
@@ -530,9 +666,9 @@ def cmd_repair_build(workspace: Path, paradigm_id: str, stderr_text: str, *, tim
     repo_dir = (workspace / "paradigms" / paradigm_id).resolve()
     repair_prompt = (
         f"You are repairing a freshly built paradigm repository at `{repo_dir}` whose baseline `loop-research init` failed.\n"
-        f"ONLY edit files inside `{repo_dir}`. NEVER touch `{HARNESS_DIR}` or `/home/data3/zr/code/rPPG_MER/ABPN`.\n"
-        f"If the failure is a timeout (e.g. >1800s), optimize training efficiency (e.g., batch size, fewer redundant inner-loop epochs/seeds, or vectorized GPU batching) so full 9-fold LOSO finishes comfortably within <300s without sacrificing LOSO strictness.\n"
-        f"IMPORTANT EXECUTION CONSTRAINT: Do NOT run full 9-fold `run_spotting.py` or leave any background process running inside this repair turn (that triggers print_timeout). Only inspect/edit files, run `smoke_check.py` (<15s) synchronously, `git add` & `git commit` your fix in `{repo_dir}`, and reply briefly so `loop-research init` can run the full 9-fold evaluation next.\n"
+        f"ONLY edit files inside `{repo_dir}`. NEVER touch any frozen evaluation harness or read-only dataset directories.\n"
+        f"If the failure is a timeout (e.g. >1800s), optimize training efficiency (e.g., batch size, fewer redundant inner-loop epochs/seeds, or vectorized GPU batching) so full validation finishes comfortably within <300s without sacrificing validation strictness.\n"
+        f"IMPORTANT EXECUTION CONSTRAINT: Do NOT run the full experiment script or leave any background process running inside this repair turn (that triggers print_timeout). Only inspect/edit files, run `smoke_check.py` (<15s) synchronously, `git add` & `git commit` your fix in `{repo_dir}`, and reply briefly so `loop-research init` can run the full baseline next.\n"
         f"Init diagnostic logs:\n{stderr_text[-3000:]}\n\n"
         f"Fix the issue (or review & commit any pending uncommitted repair edits if already sound), verify `smoke_check.py` passes, commit to git in `{repo_dir}`, and exit immediately."
     )
@@ -619,17 +755,40 @@ def cmd_execute(
 
     state = json.loads((run_dir / "state.json").read_text())
     graph = json.loads((run_dir / "graph.json").read_text()) if (run_dir / "graph.json").is_file() else {}
-    best_f1 = max([state["best_metrics"].get("f1", 0.0)] + [n["metrics"].get("f1", 0.0) for n in state.get("frontier", [])])
-    best_tp = max([state["best_metrics"].get("tp", 0.0)] + [n["metrics"].get("tp", 0.0) for n in state.get("frontier", [])])
+    best_metrics = state.get("best_metrics") or {}
+    draft_path = workspace / "proposal_draft.json"
+    goal_cfg: dict = {}
+    if draft_path.is_file():
+        gfile = json.loads(draft_path.read_text(encoding="utf-8")).get("goal_file")
+        if gfile and Path(gfile).is_file():
+            goal_cfg = json.loads(Path(gfile).read_text(encoding="utf-8"))
+    primary_metric = goal_cfg.get("target_metric") or next(iter(best_metrics.keys()), "primary_score")
+    direction = str(goal_cfg.get("metric_direction", "maximize")).lower()
+    baseline_val = goal_cfg.get("baseline_score")
+    frontier_vals = [
+        n["metrics"][primary_metric]
+        for n in state.get("frontier", [])
+        if isinstance(n.get("metrics"), dict) and primary_metric in n["metrics"]
+    ]
+    if primary_metric in best_metrics:
+        frontier_vals.append(best_metrics[primary_metric])
+    best_primary = (
+        (min(frontier_vals) if direction.startswith("min") else max(frontier_vals))
+        if frontier_vals
+        else 0.0
+    )
     verdict: Literal["goal_met", "promising", "interrupted", "falsified"]
     if state.get("stop_reason") in {"validation_targets_met", "offline_targets_met"}:
         verdict = "goal_met"
     elif state.get("stop_reason") == "infrastructure_retry_limit":
         verdict = "interrupted"
-    elif best_f1 >= 0.14:
-        verdict = "promising"
-    else:
+    elif state.get("stop_reason") == "paradigm_pivot":
         verdict = "falsified"
+    elif baseline_val is not None:
+        improved = (best_primary < baseline_val) if direction.startswith("min") else (best_primary > baseline_val)
+        verdict = "promising" if improved else "falsified"
+    else:
+        verdict = "promising" if frontier_vals else "falsified"
 
     record = {
         "paradigm_id": paradigm_id,
@@ -639,9 +798,9 @@ def cmd_execute(
         "stop_reason": state.get("stop_reason"),
         "completed_batches": state["completed_batches"],
         "used": state["used"],
-        "best_metrics": state["best_metrics"],
-        "frontier_best_f1": best_f1,
-        "frontier_best_tp": best_tp,
+        "primary_metric": primary_metric,
+        "frontier_best_primary": best_primary,
+        "best_metrics": best_metrics,
         "frontier_size": len(state.get("frontier", [])),
         "graph_nodes": len(graph.get("nodes", {})),
         "auto_refuted_targets": state.get("auto_refuted_targets", []),

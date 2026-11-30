@@ -698,20 +698,20 @@ function renderAll() {{
   }} else {{
     const rows = hist.map(h => {{
       const m = h.best_metrics || {{}};
-      const f1 = Math.max(m.f1 || 0, h.frontier_best_f1 || 0);
-      const tp = Math.max(m.tp || 0, h.frontier_best_tp || 0);
-      const sumCheck = (m.tp != null && m.fp != null && m.ignored != null) ? (m.tp + m.fp + m.ignored) : "-";
+      const primaryName = h.primary_metric || Object.keys(m)[0] || "primary";
+      const primaryVal = (h.frontier_best_primary != null) ? Number(h.frontier_best_primary) : Number(m[primaryName] || 0);
+      const metricSummary = Object.entries(m).slice(0, 6).map(([k, v]) => `${{k}}=${{typeof v === "number" ? Number(v).toFixed(4) : v}}`).join(" · ") || "-";
       return `<tr>
         <td><strong>${{esc(h.paradigm_id)}}</strong></td>
         <td>${{esc(h.verdict)}} <span class="muted">(${{esc(h.stop_reason || h.phase)}})</span></td>
-        <td><strong>TP=${{tp}}</strong> / F1=${{f1.toFixed(5)}}</td>
-        <td>FP=${{m.fp ?? "-"}} / ign=${{m.ignored ?? "-"}} (sum=${{sumCheck}})</td>
-        <td>t05_f1=${{(m.threshold05_f1 || 0).toFixed(5)}}</td>
+        <td><strong>${{esc(primaryName)}}=${{primaryVal.toFixed(5)}}</strong></td>
+        <td>${{esc(metricSummary)}}</td>
+        <td>nodes=${{h.graph_nodes ?? "-"}} / batches=${{h.completed_batches ?? "-"}}</td>
       </tr>`;
     }}).join("");
     document.getElementById("history-wrap").innerHTML = `
       <table>
-        <thead><tr><th>范式 ID</th><th>状态 / 结论</th><th>最高 TP / F1</th><th>FP / ignored 守恒</th><th>threshold05_f1</th></tr></thead>
+        <thead><tr><th>范式 ID</th><th>状态 / 结论</th><th>主指标最优值</th><th>实测指标摘要</th><th>搜索规模</th></tr></thead>
         <tbody>${{rows}}</tbody>
       </table>
     `;

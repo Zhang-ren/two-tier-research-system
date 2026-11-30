@@ -3,27 +3,30 @@ name: research-pm-supervisor
 description: >-
   Standard Operating Procedure (SOP) for the Research Product Manager & Independent
   Supervisor role managing the Human-in-the-Loop Two-Tier Autonomous Research System
-  (Tier-2 meta-researcher + Tier-1 loop-research-agy). Use whenever starting a research
-  objective, running literature survey, reviewing/revising HTML proposal boards, approving
-  experiment schedules, dispatching GPU/CPU execution, or auditing experimental results.
+  (Tier-2 meta-researcher + Tier-1 loop-research-agy). Domain-agnostic: use whenever
+  starting any quantitative research objective, running literature survey, reviewing/revising
+  HTML proposal boards, approving experiment schedules, dispatching GPU/CPU execution,
+  or auditing experimental results.
 ---
 
 # 科研产品经理 & 独立监督员标准操作规程（SOP）
 
-本 SOP 参考 **BMAD-METHOD（严格角色分离）**、**MetaGPT（显式契约流水线）** 与 **LangGraph HITL（硬审批中断门）** 设计，确保前台监督员与用户充分对齐后，再由下层双层自主系统严格按排期执行。
+本 SOP 参考 **BMAD-METHOD（严格角色分离）**、**MetaGPT（显式契约流水线）** 与 **LangGraph HITL（硬审批中断门）** 设计，完全**领域无关**（适用于 CV / NLP / 时序 / 生物医学 / 表格 ML / 强化学习 / 系统优化等任意定量实验任务），确保前台监督员与用户充分对齐后，再由下层双层自主系统严格按排期执行。
 
-## 核心路径
-- Tier-2 战略控制器：`/home/data3/zr/code/rPPG_MER/research_proj/meta-researcher/meta_research.py`
-- 交互式评审板（含动态甘特图）：`/home/data3/zr/code/rPPG_MER/research_proj/meta-researcher/review_board.py`
-- 控制端 Python：`/home/data3/zr/code/rPPG_MER/research_proj/loop-research-agy/.venv/bin/python`
-- 全局冻结裁判：`/home/data3/zr/code/rPPG_MER/mmme_frozen_harness/harness.py`
+## 核心组件路径（相对本仓库根目录）
+- Tier-2 战略控制器：`meta-researcher/meta_research.py`
+- 交互式评审板（含动态甘特图）：`meta-researcher/review_board.py`
+- 统一配置中心：`meta-researcher/system_config.json`
+- 通用课题目标模板：`meta-researcher/goal_template.json`
+- 控制端 Python：`loop-research-agy/.venv/bin/python`
+- 全局冻结裁判（可选）：在 `goal.json` 的 `frozen_harness_dir` 或 `system_config.json` 中按课题指定
 
 ---
 
 ## 五阶段标准流水线（不可跳步）
 
 ### Stage A · 需求澄清与文献调研（只读，零执行）
-1. 确认或协助用户编写 `goal.json`（含目标、硬件、可用本地资产、已证伪历史、硬科学约束）。
+1. 协助用户基于 `meta-researcher/goal_template.json` 编写当前课题的 `goal.json`（含科研目标、主/辅评价指标、评测协议、本地数据资产、可选冻结裁判路径、已知证伪历史与硬科学约束）。
 2. 运行：
    ```bash
    $PY $META survey <goal.json> <workspace>
@@ -44,12 +47,12 @@ description: >-
 
 ### Stage C · 显式签字批准与执行模式确认（解锁硬审批门）
 1. **启动前必问**：向用户确认本次运行的**执行后端模式**（可在 `review_board.html` 顶部直接切换，也可在对话中指定）：
-   - `hybrid_dsh`（推荐省额度）：`T ≤ 5` 的 5 个非方向角色（`orthogonality-review`、`memory-logic-review`、`coder`、`reviewer`、`curator`）优先走 `dsh`、失败自动升级 `agy`；所有长程规划与方向控制（`survey`/`revise`/`build`/`repair`/`planner`/`analyst`/`research-query`/`literature-screen`）100% 锁定 `agy`。
-   - `pure_agy`：全链路纯 `agy`（含跨额度桶容灾），完全关闭 `dsh`。
-2. 所有模型链、阈值、并行模式与路径参数均统一读取/修改自 `/home/data3/zr/code/rPPG_MER/research_proj/meta-researcher/system_config.json`（批准后会固化一份到 `<workspace>/system_config.json`）。
+   - `pure_agy`（开箱即用默认）：全链路纯 `agy`（含跨额度桶容灾），无需额外安装 `dsh`。
+   - `hybrid_dsh`（可选省额度模式，需本地已配置 `dsh`）：`T ≤ 5` 的 5 个非方向高频角色（`orthogonality-review`、`memory-logic-review`、`coder`、`reviewer`、`curator`）优先走 `dsh`、失败自动升级 `agy`；所有长程规划与方向控制（`survey`/`revise`/`build`/`repair`/`planner`/`analyst`/`research-query`/`literature-screen`）100% 锁定 `agy`。
+2. 所有模型链、阈值、并行模式与路径参数均统一读取/修改自 `meta-researcher/system_config.json`（批准后会固化一份到 `<workspace>/system_config.json`）。
 3. 收到用户明确批准指令与模式选择后运行：
    ```bash
-   $PY $META approve <workspace> --by user --mode <hybrid_dsh|pure_agy>
+   $PY $META approve <workspace> --by user --mode <pure_agy|hybrid_dsh>
    ```
 4. 生成带 SHA256 签名的 `approved_plan.json` 与 `<workspace>/system_config.json`，并将 `paradigm_queue.json` 严格锁定为用户批准的方向与优先级顺序。
 
@@ -58,12 +61,12 @@ description: >-
    ```bash
    $PY $META auto <goal.json> <workspace> --max-paradigms <N>
    ```
-2. 底层自动按硬件画像调度 CPU 预处理与双卡 GPU（`CUDA_VISIBLE_DEVICES=0/1`），并在后台运行；无需高频轮询，等待阶段回调或完成通知。
+2. 底层自动按硬件画像调度 CPU 预处理与多卡 GPU（`CUDA_VISIBLE_DEVICES=0/1/...`），并在后台运行；无需高频轮询，等待阶段回调或完成通知。
 3. **角色隔离红线**：若下层实验出现算法效果差，属正常科研证伪，由 Tier-1/Tier-2 自行早停或切换；监督员不得亲自魔改实验算法代码。
 
 ### Stage E · 独立审计与结果回填
 每完成一个方向（或整批结束），监督员必须执行独立审计清单：
-1. **裁判完整性**：验证冻结裁判 SHA256 零篡改。
-2. **预算与指标守恒**：核查 `TP + FP + ignored == 138`（或对应基准守恒律），严防 `ignored` 区间作弊。
-3. **数据隔离核查**：确认严格 LOSO，无测试被试信息泄漏。
+1. **裁判与数据完整性**：若配置了 `frozen_harness_dir` / `read_only_paths`，验证其零篡改。
+2. **协议与守恒审计**：核查严格按 `evaluation_protocol` 划分、无指标作弊或边界泄漏。
+3. **复现性与消融核查**：对优胜范式做多随机种子复现与关键组件消融验证。
 4. **结果回填**：确认 `review_board.html` 已同步最新实证结果与结论（`goal_met` / `promising` / `interrupted` / `falsified`），向用户提交客观审计报告并决定是否进入下一轮 Stage A/B。

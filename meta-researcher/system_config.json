@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "execution_backend_mode": "hybrid_dsh",
+  "execution_backend_mode": "pure_agy",
   "available_backend_modes": {
     "hybrid_dsh": "T=5 混合降本模式：5 个非方向高频角色（orthogonality-review/memory-logic-review/coder/reviewer/curator）优先走 dsh（失败自动升级 agy），全部长程规划与方向把控 100% 锁定 agy。",
     "pure_agy": "纯 agy 模式：全链路 100% 使用 agy（自动启用跨额度桶 Claude ↔ Gemini 容灾），完全不调用 dsh。"
@@ -24,8 +24,8 @@
       "research-query",
       "literature-screen"
     ],
-    "dsh_binary": "/home/data3/zr/.local/bin/dsh",
-    "dsh_env_file": "/home/data3/zr/.dsh/.env",
+    "dsh_binary": "",
+    "dsh_env_file": "~/.dsh/.env",
     "dsh_timeout_seconds": 120
   },
   "model_chains": {
@@ -77,9 +77,9 @@
     "paradigm_pivot_batches": 2
   },
   "paths": {
-    "loop_bin": "/home/data3/zr/code/rPPG_MER/research_proj/loop-research-agy/.venv/bin/loop-research",
-    "agy_bin": "/home/data3/zr/opt/agy-runtime/bin/agy",
-    "harness_dir": "/home/data3/zr/code/rPPG_MER/mmme_frozen_harness",
-    "experiment_python": "/home/data3/zr/anaconda3/bin/python"
+    "loop_bin": "",
+    "agy_bin": "",
+    "harness_dir": "",
+    "experiment_python": ""
   }
 }

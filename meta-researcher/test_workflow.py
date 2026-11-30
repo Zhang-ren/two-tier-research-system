@@ -11,9 +11,12 @@ from review_board import render_review_board
 
 
 def test_workflow_with_gantt_and_sop() -> None:
-    root = Path("/home/data3/zr/code/rPPG_MER")
-    assert (root / "AGENTS.md").is_file(), "Missing root AGENTS.md"
-    assert (root / ".agents/skills/research-pm-supervisor/SKILL.md").is_file(), "Missing SOP SKILL.md"
+    repo_root = Path(__file__).resolve().parent.parent
+    assert (repo_root / "LICENSE").is_file(), "Missing root LICENSE"
+    assert (repo_root / "sop-and-rules" / "AGENTS.md").is_file(), "Missing sop-and-rules/AGENTS.md"
+    assert (repo_root / "sop-and-rules" / ".agents/skills/research-pm-supervisor/SKILL.md").is_file(), "Missing SOP SKILL.md"
+    assert (Path(__file__).resolve().parent / "goal_template.json").is_file(), "Missing goal_template.json"
+    assert mr.verify_global_harness()["status"].startswith("skipped")
 
     with tempfile.TemporaryDirectory() as tmp:
         ws = Path(tmp) / "ws"
@@ -34,35 +37,35 @@ def test_workflow_with_gantt_and_sop() -> None:
 
         # 3. Draft with execution_stages + render Gantt HTML board
         draft = {
-            "diagnosis_of_past_failures": "Dense frozen embeddings lose 1-2px micro-motion.",
-            "hardware_scheduling_strategy": "Overlap CPU strain extraction with dual-GPU training.",
+            "diagnosis_of_past_failures": "High-capacity end-to-end encoders overfit on small cross-validation folds.",
+            "hardware_scheduling_strategy": "Overlap CPU feature extraction with dual-GPU model training.",
             "literature_survey": [
                 {
-                    "paper_title": "SpotFormer (ACMMM 2023)",
-                    "venue_year": "ACM MM 2023",
-                    "benchmark_setting": "CAS(ME)^2 / SAMM-LV",
-                    "core_method": "Multi-scale ROI optical flow transformer",
-                    "relevance_and_risk_for_our_project": "Overfits when only 37 events exist",
+                    "paper_title": "Tabular / Time-Series Hybrid Benchmark (NeurIPS 2024)",
+                    "venue_year": "NeurIPS 2024",
+                    "benchmark_setting": "5-fold Stratified Cross-Validation",
+                    "core_method": "Multi-scale feature fusion with regularized linear/tree rankers",
+                    "relevance_and_risk_for_our_project": "Overfits when sample count is limited",
                 }
             ],
             "paradigms": [
                 {
                     "id": "dir_a",
                     "title": "Direction A",
-                    "paradigm_family": "Physics Strain",
-                    "paper_references": ["Liong et al. Optical Strain"],
-                    "core_hypothesis": "Strain invariants suppress rigid head motion.",
-                    "why_not_refuted": "Not tested with multi-scale wavelets.",
-                    "why_suitable_for_this_dataset": "Low-DoF fits 37 events.",
-                    "feature_source": "Optical strain tensor",
-                    "model_architecture": "Low-DoF ranker",
-                    "training_strategy": "Pairwise ranking",
+                    "paradigm_family": "Domain Feature Ranker",
+                    "paper_references": ["Regularized Multi-Scale Features"],
+                    "core_hypothesis": "Domain invariants suppress spurious variance.",
+                    "why_not_refuted": "Not yet tested with multi-scale wavelets.",
+                    "why_suitable_for_this_dataset": "Low-DoF generalizes cleanly on small datasets.",
+                    "feature_source": "Multi-scale spectral features",
+                    "model_architecture": "Low-DoF regularized ranker",
+                    "training_strategy": "Nested cross-validation",
                     "tunable_axes": ["axis1", "axis2", "axis3"],
-                    "falsification_criteria": "F1 < 0.08 after 2 batches",
+                    "falsification_criteria": "Primary score below baseline after 2 batches",
                     "estimated_runtime": "~15m total",
                     "execution_stages": [
-                        {"stage_name": "CPU 特征提取", "resource_type": "cpu", "estimated_minutes": 4.0, "can_overlap_with_other_paradigms": True, "detail": "12 threads"},
-                        {"stage_name": "GPU 9折训练", "resource_type": "gpu", "estimated_minutes": 10.0, "can_overlap_with_other_paradigms": True, "detail": "GTX 1080 Ti"},
+                        {"stage_name": "CPU 特征提取", "resource_type": "cpu", "estimated_minutes": 4.0, "can_overlap_with_other_paradigms": True, "detail": "Multi-thread CPU"},
+                        {"stage_name": "GPU 交叉验证训练", "resource_type": "gpu", "estimated_minutes": 10.0, "can_overlap_with_other_paradigms": True, "detail": "GPU training"},
                     ],
                     "priority": 2,
                     "agent_response_to_feedback": "",
@@ -70,28 +73,28 @@ def test_workflow_with_gantt_and_sop() -> None:
                 {
                     "id": "dir_b",
                     "title": "Direction B (to reject)",
-                    "paradigm_family": "3D CNN",
-                    "paper_references": ["LGSNet"],
-                    "core_hypothesis": "3D CNN learns raw pixel residuals.",
-                    "why_not_refuted": "Pixel space not tested.",
+                    "paradigm_family": "Heavy Deep Backbone",
+                    "paper_references": ["Deep Baseline"],
+                    "core_hypothesis": "Deep backbone learns end-to-end representations.",
+                    "why_not_refuted": "Raw inputs not yet tested.",
                     "why_suitable_for_this_dataset": "Needs strong regularization.",
-                    "feature_source": "Raw grayscale frames",
-                    "model_architecture": "2.5D CNN",
-                    "training_strategy": "OHEM",
+                    "feature_source": "Raw input tensors",
+                    "model_architecture": "Deep neural encoder",
+                    "training_strategy": "End-to-end SGD",
                     "tunable_axes": ["axis1", "axis2", "axis3"],
-                    "falsification_criteria": "F1 < 0.05 after 2 batches",
+                    "falsification_criteria": "Primary score below floor after 2 batches",
                     "estimated_runtime": "~40m total",
                     "execution_stages": [
-                        {"stage_name": "CPU 帧缓存", "resource_type": "cpu", "estimated_minutes": 10.0, "can_overlap_with_other_paradigms": True, "detail": "12 threads"},
-                        {"stage_name": "GPU 2.5D CNN", "resource_type": "gpu", "estimated_minutes": 30.0, "can_overlap_with_other_paradigms": True, "detail": "GTX 1080 Ti"},
+                        {"stage_name": "CPU 数据预处理", "resource_type": "cpu", "estimated_minutes": 10.0, "can_overlap_with_other_paradigms": True, "detail": "Multi-thread CPU"},
+                        {"stage_name": "GPU 端到端训练", "resource_type": "gpu", "estimated_minutes": 30.0, "can_overlap_with_other_paradigms": True, "detail": "GPU training"},
                     ],
                     "priority": 1,
                     "agent_response_to_feedback": "",
                 },
             ],
-            "research_questions_for_user": ["Q1: Prefer fast physics models or heavier CNNs?"],
+            "research_questions_for_user": ["Q1: Prefer fast low-DoF models or heavier deep backbones?"],
             "revision_number": 0,
-            "goal_file": "/home/data3/zr/code/rPPG_MER/research_proj/meta-researcher/goal_mmme_visual.json",
+            "goal_file": str(Path(__file__).resolve().parent / "goal_template.json"),
         }
         mr.atomic_json(ws / "proposal_draft.json", draft)
         board = render_review_board(ws)

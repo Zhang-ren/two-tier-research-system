@@ -66,7 +66,7 @@ def test_cross_run_shared_knowledge_base(tmp_path: Path):
     run2 = tmp_path / "run-2"
     run1.mkdir()
     run2.mkdir()
-    project_key = "rppg-mer-project"
+    project_key = "demo-ml-project"
 
     # Initialize minimal StateStore for publication_gate in run1
     ev1 = Evidence(run1)
@@ -92,10 +92,10 @@ def test_cross_run_shared_knowledge_base(tmp_path: Path):
 
     mem1 = Memory(run1, ev1, project_scope=project_key, shared_root=shared_kb)
     draft = MemoryDraft(
-        title="Temporal normalization improves rPPG spotting stability",
+        title="Temporal normalization improves sequence modeling stability",
         content="Applying per-window temporal normalization reduced variance on validation.",
         evidence_ids=[obs],
-        applicability="Valid for 30fps facial rPPG spotting windows.",
+        applicability="Valid for sliding-window time-series benchmarks.",
         kind="experience",
     )
     key = mem1.propose(draft, project_key, batch=1)
@@ -106,7 +106,7 @@ def test_cross_run_shared_knowledge_base(tmp_path: Path):
     # Now open a brand-new Run 2 with empty local memory, pointing to the same shared KB
     ev2 = Evidence(run2)
     mem2 = Memory(run2, ev2, project_scope=project_key, shared_root=shared_kb)
-    hits = mem2.search("temporal normalization rPPG", project_key)
+    hits = mem2.search("temporal normalization sequence", project_key)
     assert len(hits) == 1
     assert hits[0]["id"] == key
     assert hits[0]["origin"] == "shared_kb"
@@ -130,14 +130,14 @@ def test_coder_self_repair_and_coupled_intervention_config():
         coder_self_repair_attempts=2,
         auto_apply_refutations=True,
         auto_refutation_threshold=2,
-        project_key="rppg-mer",
+        project_key="demo-ml",
         shared_memory_dir="/tmp/shared-kb",
     )
     assert project.frontier_size == 4
     assert project.intervention_mode == "coupled"
     assert project.coder_self_repair_attempts == 2
     assert project.auto_apply_refutations is True
-    assert project.project_key == "rppg-mer"
+    assert project.project_key == "demo-ml"
 
     h = Hypothesis(
         title="Merge branch 1 and 2",
