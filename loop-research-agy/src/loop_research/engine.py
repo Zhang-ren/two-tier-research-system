@@ -20,6 +20,7 @@ from langgraph.graph import END, START, StateGraph
 
 from .command_candidate import STRUCTURE_TARGET, candidate_code, candidate_parts, frozen_baseline_code, structural
 from .command_experiment import prepare, split_view
+from .failure_triage import TriageDecision, triage_runtime_failure
 from .followup import history as batch_history
 from .followup import propose as propose_followup
 from .followup import exact_refuted
@@ -426,8 +427,10 @@ class Research:
             self.request_research("progressive", ["Reassess the remaining hypotheses against the newly measured best code, preserving frozen objectives."])
             return
         pool = pool_record["directions"]
+        quarantined = set(state.quarantined_targets)
         pool = [direction for direction in pool if direction["machine_target"] in approved_targets
                 and (direction["machine_target"] not in state.research_avoid_targets or requires_structure)
+                and direction["machine_target"] not in quarantined
                 and direction["id"] not in state.attempted_directions]
         by_id = {direction["id"]: direction for direction in pool}
         paper_ids = sorted({quote["source_id"] for direction in pool for quote in direction["quotes"]})
@@ -438,10 +441,17 @@ class Research:
         if requires_structure:
             count = min(count, 1)
         if escape and not requires_structure:
-            count = min(count, len(set(approved_targets) - set(state.research_avoid_targets)))
+            count = min(count, len(set(approved_targets) - set(state.research_avoid_targets) - quarantined))
         if pool_record.get("repository_controls"):
             count = min(count, len({item["machine_target"] for item in pool}))
+        elif quarantined and pool:
+            count = min(count, len({item["machine_target"] for item in pool}))
         if not count:
+            if quarantined:
+                self.update(lambda s: (setattr(s, "phase", "review"), setattr(s, "stop_reason", "infra_circuit_breaker")), "all_targets_quarantined")
+                self._write_escalations(self.store.read())
+                self.report()
+                return
             self.update(lambda s: self._prepare_final(s, "no_distinct_escape_target"), "escape_space_exhausted")
             return
         if len({direction["machine_target"] for direction in pool}) < count:
@@ -452,6 +462,7 @@ class Research:
                    "source_ids": list(refs.values()) + [state.direction_pool] + paper_ids, "baseline": state.best_metrics,
                    "baseline_code": self.evidence.get(state.best_code)["content"]["code"],
                    "branches": count, "refuted_keys": state.refuted_keys,
+                   "quarantined_targets": state.quarantined_targets,
                    "requirements": "Produce exactly branches hypotheses with distinct axes. Each branch changes one variable relative to baseline. "
                    "Hypotheses must be falsifiable and include parameter boundaries. Do not claim causality from a single run.",
                    "approved_memory": self.memory.search(self.project.objective, state.project_id),
@@ -523,7 +534,10 @@ class Research:
                 " In tradeoff.relationship explain the two directions in the prior frozen measurements, "
                 "their feasible operating conditions, and uncertainty. In tradeoff.next_check identify a "
                 "bounded new comparison or research question that can resolve the tension. "
-                "Copy every evidence_id and required_protected_metric into the tradeoff record."
+                "Copy every evidence_id and required_protected_metric into the tradeoff record. "
+                "CRITICAL CONTRACT: Every opposing measurement ID in opposing_measurements (together with "
+                "previous_analysis_id) MUST also appear in hypotheses[i].source_ids for at least one dispatched "
+                "hypothesis so that each opposing measurement directly motivates a hypothesis in this batch."
             )
         try:
             response = TradeoffPlan if tradeoffs else Plan
@@ -539,7 +553,12 @@ class Research:
                     addressed = {key for hypothesis in plan.hypotheses
                                  if state.last_analysis in hypothesis.source_ids for key in hypothesis.source_ids}
                     if not set(tradeoffs) <= addressed:
-                        raise ValueError("Each opposing measurement must motivate a dispatched hypothesis")
+                        missing = sorted(set(tradeoffs) - addressed)
+                        raise ValueError(
+                            f"Each opposing measurement must motivate a dispatched hypothesis: "
+                            f"include previous_analysis_id ({state.last_analysis}) AND every missing opposing "
+                            f"measurement ID {missing} inside hypotheses[i].source_ids."
+                        )
         except (ValueError, WorkerFailure) as exc:
             artifact = self.evidence.put("rejected_plan", {"reason": str(exc)}, payload["source_ids"])
             def reject(current):
@@ -552,10 +571,6 @@ class Research:
             self.evidence.put("progressive_research_request", {"plan": plan.model_dump(), "worker": meta}, payload["source_ids"])
             self.request_research("progressive", plan.research_questions)
             return
-        axes = [h.axis.strip().casefold() for h in plan.hypotheses]
-        allow_coupled = self.project.intervention_mode == "coupled"
-        if len(set(axes)) != count or (not allow_coupled and any(not h.single_variable for h in plan.hypotheses)):
-            raise ValueError("Duplicate axis or unapproved multi-variable protocol")
         if len({h.machine_target for h in plan.hypotheses}) != count:
             artifact = self.evidence.put("rejected_overlapping_plan", {"plan": plan.model_dump(),
                 "reason": "Select distinct machine_target values; different names do not create different interventions."}, payload["source_ids"])
@@ -565,30 +580,43 @@ class Research:
                     current.phase = "review"
             self.update(rejected, "replan_overlapping_targets")
             return
-        frontier_ids = {node.id for node in state.frontier}
-        for hypothesis in plan.hypotheses:
-            if hypothesis.merge_node_ids:
-                if (len(hypothesis.merge_node_ids) != 2 or len(set(hypothesis.merge_node_ids)) != 2
-                        or not set(hypothesis.merge_node_ids) <= frontier_ids):
-                    raise ValueError("Merge hypothesis must reference two distinct active frontier nodes")
+        try:
+            axes = [h.axis.strip().casefold() for h in plan.hypotheses]
+            allow_coupled = self.project.intervention_mode == "coupled"
+            if len(set(axes)) != count or (not allow_coupled and any(not h.single_variable for h in plan.hypotheses)):
+                raise ValueError("Duplicate axis or unapproved multi-variable protocol")
+            frontier_ids = {node.id for node in state.frontier}
+            for hypothesis in plan.hypotheses:
+                if hypothesis.merge_node_ids:
+                    if (len(hypothesis.merge_node_ids) != 2 or len(set(hypothesis.merge_node_ids)) != 2
+                            or not set(hypothesis.merge_node_ids) <= frontier_ids):
+                        raise ValueError("Merge hypothesis must reference two distinct active frontier nodes")
+                    if hypothesis_key(hypothesis) in state.refuted_keys:
+                        raise ValueError("Previously refuted hypothesis blocked")
+                    if not set(hypothesis.source_ids) <= set(payload["source_ids"]):
+                        raise ValueError("Unsupported hypothesis source")
+                    continue
+                direction = by_id.get(hypothesis.direction_id)
+                if not direction or direction["machine_target"] != hypothesis.machine_target:
+                    raise ValueError("Hypothesis not linked to a screened direction")
+                if direction.get("classifier_name") != hypothesis.classifier_name:
+                    raise ValueError("Hypothesis changed the paper-supported classifier implementation")
+                if not {q["source_id"] for q in direction["quotes"]} <= set(hypothesis.source_ids):
+                    raise ValueError("Hypothesis omitted its original paper evidence")
+                if hypothesis.machine_target not in approved_targets:
+                    raise ValueError("Hypothesis lacks an authorized structural intervention target")
                 if hypothesis_key(hypothesis) in state.refuted_keys:
                     raise ValueError("Previously refuted hypothesis blocked")
                 if not set(hypothesis.source_ids) <= set(payload["source_ids"]):
                     raise ValueError("Unsupported hypothesis source")
-                continue
-            direction = by_id.get(hypothesis.direction_id)
-            if not direction or direction["machine_target"] != hypothesis.machine_target:
-                raise ValueError("Hypothesis not linked to a screened direction")
-            if direction.get("classifier_name") != hypothesis.classifier_name:
-                raise ValueError("Hypothesis changed the paper-supported classifier implementation")
-            if not {q["source_id"] for q in direction["quotes"]} <= set(hypothesis.source_ids):
-                raise ValueError("Hypothesis omitted its original paper evidence")
-            if hypothesis.machine_target not in approved_targets:
-                raise ValueError("Hypothesis lacks an authorized structural intervention target")
-            if hypothesis_key(hypothesis) in state.refuted_keys:
-                raise ValueError("Previously refuted hypothesis blocked")
-            if not set(hypothesis.source_ids) <= set(payload["source_ids"]):
-                raise ValueError("Unsupported hypothesis source")
+        except ValueError as exc:
+            artifact = self.evidence.put("rejected_plan", {"reason": str(exc), "plan": plan.model_dump()}, payload["source_ids"])
+            def reject_contract(current):
+                current.last_rejection, current.rejected_batches = artifact, current.rejected_batches + 1
+                if current.rejected_batches >= 3:
+                    current.phase, current.stop_reason = "review", "planner_contract_retry_limit"
+            self.update(reject_contract, "reject_plan:" + artifact)
+            return
         parents = payload["source_ids"]
         if len(plan.hypotheses) > 1:
             check, accepted = self.assess_plan_orthogonality(state, plan, meta, parents)
@@ -754,6 +782,24 @@ class Research:
                 payload["requirements"] += " Combine the verified beneficial changes from merge_sources cleanly."
             if is_coupled:
                 payload["intervention_mode"] = "coupled"
+            if task.runtime_repair_feedback:
+                payload["runtime_repair_feedback"] = task.runtime_repair_feedback
+                rt_cat = task.runtime_repair_feedback.get("category")
+                if rt_cat == "resource_sched":
+                    payload["requirements"] += (
+                        " RUNTIME SELF-REPAIR (OOM/Resource): Previous execution hit a memory/resource fault. "
+                        "Reduce batch size, add chunked processing, or lighten memory footprint while preserving the hypothesis."
+                    )
+                elif rt_cat == "timeout_perf":
+                    payload["requirements"] += (
+                        " RUNTIME SELF-REPAIR (Timeout/Perf): Previous execution exceeded timeout. "
+                        "Ensure shared cache reuse (LOOP_PARADIGM_CACHE_DIR), vectorize bottlenecks, or reduce redundant work."
+                    )
+                else:
+                    payload["requirements"] += (
+                        " RUNTIME SELF-REPAIR (Code Bug): Fix the exact runtime exception shown in runtime_repair_feedback "
+                        "and ensure the repaired candidate passes smoke_check."
+                    )
             if self.command:
                 payload["requirements"] = "Return the complete JSON parameter object in the code field. Change only the declared machine target."
                 payload["parameter_choices"] = self.command.choices
@@ -819,7 +865,10 @@ class Research:
                         seen_hashes.add(self.evidence.get(state.baseline_evidence)["content"].get("code_sha256", ""))
                         for _, prev_batch in batch_history(self):
                             for prev_task in prev_batch.get("tasks", []):
-                                if prev_task.get("code_artifact") and prev_task.get("status") in {"succeeded", "code_failed"}:
+                                if prev_task.get("code_artifact") and (
+                                    prev_task.get("status") == "succeeded"
+                                    or (prev_task.get("status") == "code_failed" and not prev_task.get("non_scientific_failure"))
+                                ):
                                     prev_code = self.evidence.get(prev_task["code_artifact"])["content"]["code"]
                                     seen_hashes.add(digest(prev_code.encode()))
                         if proposed_hash in seen_hashes:
@@ -919,11 +968,81 @@ class Research:
                 self.update(submit, "submit_training")
         self.update(lambda s: setattr(s, "phase", "monitor"), "await_training")
 
+    def _read_job_stderr(self, receipt: str | None) -> str:
+        if not receipt:
+            return ""
+        try:
+            job_dir = self.platform.root / receipt
+        except Exception:
+            return ""
+        for fname in ("command.stderr.log", "stderr.log"):
+            log_path = job_dir / fname
+            if log_path.is_file():
+                try:
+                    txt = log_path.read_text(encoding="utf-8", errors="replace").strip()
+                    if txt:
+                        return txt[-4000:]
+                except OSError:
+                    pass
+        return ""
+
+    def _write_escalations(self, state: State) -> Path:
+        payload = {
+            "project_id": state.project_id,
+            "quarantined_targets": list(state.quarantined_targets),
+            "unrecoverable_tech_failures": state.unrecoverable_tech_failures,
+            "max_unrecoverable_tech_failures": self.project.max_unrecoverable_tech_failures,
+            "escalations": list(state.escalations),
+            "updated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+        }
+        out_path = self.root / "escalations.json"
+        atomic(out_path, json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"))
+        return out_path
+
     def monitor(self):
         state = self.store.read()
         retry_ids, exhausted = [], []
+        runtime_requeue_ids: list[str] = []
+        system_wide_breaker = False
         for task in state.active_tasks:
             if task.status in {"infra_failed", "contract_rejected"}:
+                if task.runtime_repairs > 0:
+                    if task.worker_failures <= self.project.infrastructure_retries:
+                        retry_ids.append(task.id)
+                    else:
+                        def quarantine_repair_exhausted(current, task_id=task.id):
+                            t = next(item for item in current.active_tasks if item.id == task_id)
+                            prev_err = str(t.error or "runtime self-repair coder failure")
+                            cat = t.failure_category or "code_bug"
+                            t.status = "quarantined"
+                            t.metrics = {}
+                            t.failure_category = cat
+                            t.non_scientific_failure = True
+                            t.runtime_repair_feedback = None
+                            t.error = f"[{cat}] AI self-repair failed ({prev_err})"[:600]
+                            target = t.hypothesis.machine_target
+                            if target and target not in current.quarantined_targets:
+                                current.quarantined_targets.append(target)
+                            current.unrecoverable_tech_failures += 1
+                            current.escalations.append({
+                                "ts": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+                                "batch": current.batch,
+                                "task_id": t.id,
+                                "machine_target": target,
+                                "axis": t.hypothesis.axis,
+                                "category": cat,
+                                "system_wide": False,
+                                "reason": "AI runtime self-repair coder failed contract/worker checks",
+                                "error": prev_err[:500],
+                                "stderr_tail": "",
+                                "resource_retries": t.resource_retries,
+                                "runtime_repairs": t.runtime_repairs,
+                                "suggested_human_action": "Inspect candidate contract error and runtime failure logs for this branch.",
+                                "evidence_id": t.evidence,
+                            })
+                        self.update(quarantine_repair_exhausted, "quarantine_after_repair_coder_failure")
+                        self._write_escalations(self.store.read())
+                    continue
                 if (task.attempts <= self.project.infrastructure_retries
                         and task.worker_failures <= self.project.infrastructure_retries):
                     retry_ids.append(task.id)
@@ -941,25 +1060,152 @@ class Research:
             if result["status"] in {"running", "unknown"}:
                 continue
             self.verify_validation(result, state.baseline_evidence)
-            artifact = self.evidence.put("training_result", result, [current_task.code_artifact, self.references()["protocol"]])
             if result["status"] == "succeeded":
+                artifact = self.evidence.put("training_result", result, [current_task.code_artifact, self.references()["protocol"]])
                 self.track(task.id, result, self.evidence.get(current_task.code_artifact)["content"]["code"], artifact)
-            def complete(current, task_id=task.id, data=result, evidence_id=artifact):
+                def complete_ok(current, task_id=task.id, data=result, evidence_id=artifact):
+                    t = next(t for t in current.active_tasks if t.id == task_id)
+                    t.status, t.evidence = "succeeded", evidence_id
+                    t.metrics = data.get("metrics", {})
+                    t.error = None
+                    t.failure_category = None
+                    t.non_scientific_failure = False
+                    t.runtime_repair_feedback = None
+                    if not t.counted:
+                        current.used += 1
+                        t.counted = True
+                self.update(complete_ok, "collect_measured_result")
+                continue
+
+            # 5-class failure triage: decouple non-scientific faults from scientific budget (`used`).
+            stderr_text = self._read_job_stderr(current_task.receipt)
+            decision = triage_runtime_failure(result, stderr_text)
+            enriched = {
+                **result,
+                "triage": decision.to_dict(),
+                "failure_category": decision.category,
+                "non_scientific_failure": not decision.counts_budget,
+            }
+            artifact = self.evidence.put("training_result", enriched, [current_task.code_artifact, self.references()["protocol"]])
+
+            if decision.category == "scientific_divergence":
+                # Valid scientific negative: consume 1 budget and pass to Analyst.
+                def complete_sci(current, task_id=task.id, data=result, evidence_id=artifact, dec=decision):
+                    t = next(t for t in current.active_tasks if t.id == task_id)
+                    t.status, t.evidence = "code_failed", evidence_id
+                    t.metrics = data.get("metrics", {})
+                    t.error = data.get("error") or dec.reason
+                    t.failure_category = dec.category
+                    t.non_scientific_failure = False
+                    t.runtime_repair_feedback = None
+                    if not t.counted:
+                        current.used += 1
+                        t.counted = True
+                self.update(complete_sci, "collect_scientific_divergence")
+                continue
+
+            # Resource/OOM/transient-infra deterministic retry (bounded, 0 scientific budget)
+            max_det_retries = (
+                max(self.project.resource_retry_attempts, self.project.infrastructure_retries)
+                if result.get("status") == "infra_failed"
+                else self.project.resource_retry_attempts
+            )
+            if decision.allow_deterministic_retry and current_task.resource_retries < max_det_retries:
+                runtime_requeue_ids.append(task.id)
+                def requeue_resource(current, task_id=task.id, data=result, evidence_id=artifact, dec=decision):
+                    t = next(t for t in current.active_tasks if t.id == task_id)
+                    t.resource_retries += 1
+                    t.failure_category = dec.category
+                    t.non_scientific_failure = True
+                    t.evidence = evidence_id
+                    t.error = data.get("error") or dec.reason
+                    t.status = "reserved"  # keep code_artifact -> resubmit exact same code
+                self.update(requeue_resource, "resource_retry:" + decision.category)
+                continue
+
+            # AI runtime self-repair (bounded, 0 scientific budget, clears code_artifact so coder fixes & smoke-checks)
+            if decision.allow_ai_repair and current_task.runtime_repairs < self.project.runtime_self_repair_attempts:
+                prev_code = ""
+                if current_task.code_artifact:
+                    prev_code = str(self.evidence.get(current_task.code_artifact)["content"].get("code") or "")[:4000]
+                runtime_requeue_ids.append(task.id)
+                def requeue_ai_repair(current, task_id=task.id, data=result, evidence_id=artifact, dec=decision, pcode=prev_code):
+                    t = next(t for t in current.active_tasks if t.id == task_id)
+                    t.runtime_repairs += 1
+                    t.failure_category = dec.category
+                    t.non_scientific_failure = True
+                    t.evidence = evidence_id
+                    t.error = data.get("error") or dec.reason
+                    t.code_artifact = None
+                    t.code_commit = None
+                    t.runtime_repair_feedback = {
+                        "attempt": t.runtime_repairs,
+                        "category": dec.category,
+                        "reason": dec.reason,
+                        "error": str(data.get("error") or "")[:800],
+                        "stderr_tail": dec.stderr_tail[-1600:],
+                        "previous_code": pcode,
+                        "instruction": dec.suggested_human_action,
+                    }
+                    t.status = "reserved"
+                self.update(requeue_ai_repair, "runtime_self_repair:" + decision.category)
+                continue
+
+            # Unrecoverable technical failure -> quarantine branch (or trip system-wide circuit breaker), 0 scientific budget
+            if decision.system_wide:
+                system_wide_breaker = True
+
+            def quarantine_branch(current, task_id=task.id, data=result, evidence_id=artifact, dec=decision):
                 t = next(t for t in current.active_tasks if t.id == task_id)
-                t.status, t.evidence = data["status"], evidence_id
-                t.metrics = data.get("metrics", {})
-                t.error = data.get("error")
-                if data["status"] != "infra_failed" and not t.counted:
-                    current.used += 1
-                    t.counted = True
-                # A broken implementation is not a fundamentally falsified research direction.
-            self.update(complete, "collect_measured_result")
+                t.status = "quarantined"
+                t.evidence = evidence_id
+                t.metrics = {}
+                t.failure_category = dec.category
+                t.non_scientific_failure = True
+                t.runtime_repair_feedback = None
+                t.error = f"[{dec.category}] {dec.reason} {str(data.get('error') or '')}".strip()[:600]
+                target = t.hypothesis.machine_target
+                if target and not dec.system_wide and target not in current.quarantined_targets:
+                    current.quarantined_targets.append(target)
+                current.unrecoverable_tech_failures += 1
+                current.escalations.append({
+                    "ts": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+                    "batch": current.batch,
+                    "task_id": t.id,
+                    "machine_target": target,
+                    "axis": t.hypothesis.axis,
+                    "category": dec.category,
+                    "system_wide": dec.system_wide,
+                    "reason": dec.reason,
+                    "error": str(data.get("error") or "")[:500],
+                    "stderr_tail": dec.stderr_tail[-1200:],
+                    "resource_retries": t.resource_retries,
+                    "runtime_repairs": t.runtime_repairs,
+                    "suggested_human_action": dec.suggested_human_action,
+                    "evidence_id": evidence_id,
+                })
+            self.update(quarantine_branch, "quarantine_branch:" + decision.category)
+            self._write_escalations(self.store.read())
+
         latest = self.store.read()
+        # Wait for all still-running sibling tasks before changing phase.
+        if any(t.status == "submitted" for t in latest.active_tasks):
+            return
+        if (
+            system_wide_breaker
+            or any(e.get("system_wide") for e in latest.escalations)
+            or latest.unrecoverable_tech_failures >= self.project.max_unrecoverable_tech_failures
+        ):
+            def trip_breaker(current):
+                current.phase, current.stop_reason = "review", "infra_circuit_breaker"
+            self.update(trip_breaker, "infra_circuit_breaker")
+            self._write_escalations(self.store.read())
+            self.report()
+            return
         if any(t.status == "unclassified_failed" for t in latest.active_tasks):
-            if not any(t.status == "submitted" for t in latest.active_tasks):
-                def unresolved(current):
-                    current.phase, current.stop_reason = "review", "unclassified_training_failure"
-                self.update(unresolved, "unclassified_training_failure")
+            def unresolved(current):
+                current.phase, current.stop_reason = "review", "unclassified_training_failure"
+            self.update(unresolved, "unclassified_training_failure")
             return
         # Collect all available receipts before a failing branch changes routing.
         if exhausted:
@@ -969,17 +1215,33 @@ class Research:
                 current.phase, current.stop_reason = "review", reason
             self.update(exhausted_retries, reason)
             return
-        if retry_ids:
+        if retry_ids or runtime_requeue_ids:
             def retry(current):
                 for t in current.active_tasks:
                     if t.id in retry_ids:
                         t.status = "reserved"
                 current.phase = "execute"
-            event = ("retry_candidate_contract" if any(t.id in retry_ids and t.status == "contract_rejected"
-                                                       for t in latest.active_tasks) else "retry_infrastructure")
+            event = (
+                "runtime_repair_or_resource_retry"
+                if runtime_requeue_ids
+                else (
+                    "retry_candidate_contract"
+                    if any(t.id in retry_ids and t.status == "contract_rejected" for t in latest.active_tasks)
+                    else "retry_infrastructure"
+                )
+            )
             self.update(retry, event)
             return
-        if all(t.status in {"succeeded", "code_failed", "cancelled"} for t in latest.active_tasks):
+        if all(t.status in {"succeeded", "code_failed", "cancelled", "quarantined"} for t in latest.active_tasks):
+            has_scientific = any(
+                t.status == "succeeded" or (t.status == "code_failed" and not t.non_scientific_failure)
+                for t in latest.active_tasks
+            )
+            if not has_scientific and any(t.status == "quarantined" for t in latest.active_tasks):
+                # All-quarantined batch (0 scientific measurements): do NOT burn completed_batches or stagnant_batches!
+                self._write_escalations(latest)
+                self.update(lambda s: setattr(s, "phase", "plan"), "replan_after_quarantined_batch")
+                return
             self.update(lambda s: setattr(s, "phase", "converge"), "batch_ready")
 
     def verify_validation(self, measured, baseline_id):
@@ -1011,7 +1273,8 @@ class Research:
                 raise ValueError("Analysis code differs from measured code")
             results.append({"hypothesis": task.hypothesis.model_dump(), "evidence_id": task.evidence,
                             "status": task.status, "measured_metrics": measured.get("metrics", {}), "error": task.error,
-                            "failure_category": measured.get("failure_category"),
+                            "failure_category": task.failure_category or measured.get("failure_category"),
+                            "non_scientific_failure": task.non_scientific_failure,
                             "iteration_counted": task.counted, "original_traceback_retained": bool(measured.get("traceback")),
                             "code_evidence": task.code_artifact, "original_code_and_diff": code})
         payload = {"objective": self.project.objective, "metrics": [m.model_dump() for m in self.project.metrics],
@@ -1045,6 +1308,12 @@ class Research:
                 "budgets in the objective as candidate iterations. Leave budget and quota statements in "
                 "accounting. Discuss observations and the runtime diagnosis in the prose."
             )
+        if any(task.status == "quarantined" for task in state.active_tasks):
+            payload["quarantined_targets"] = list(state.quarantined_targets)
+            payload["requirements"] += (
+                " Note: Any task with status='quarantined' encountered a non-scientific technical/resource blocker "
+                "(0 scientific budget consumed). Do NOT treat a quarantined branch as scientifically refuted."
+            )
         if policy := self.project.metric_policy:
             payload["metric_policy"] = policy.model_dump()
             payload["metric_outcomes"] = {row["evidence_id"]: self.metric_outcome(row["measured_metrics"], payload["baseline"])
@@ -1054,7 +1323,7 @@ class Research:
 
     def converge(self):
         state = self.store.read()
-        if not all(t.status in {"succeeded", "code_failed", "cancelled"} for t in state.active_tasks):
+        if not all(t.status in {"succeeded", "code_failed", "cancelled", "quarantined"} for t in state.active_tasks):
             raise ValueError("Cannot converge incomplete batch")
         payload = self.analysis_payload(state)
         evidence_ids = payload["evidence_ids"]
@@ -1068,7 +1337,17 @@ class Research:
             analysis, meta = model.model_validate(saved["analysis"]), saved["worker"]
         else:
             model = FailureBatchAnalysis if "execution_accounting" in payload else Analysis
-            analysis, meta = self.worker.run("analyst", payload, model, cancel_check=self.cancelled)
+            try:
+                analysis, meta = self.worker.run("analyst", payload, model, cancel_check=self.cancelled)
+            except (WorkerFailure, ValueError) as exc:
+                artifact = self.evidence.put("rejected_analysis", {"reason": str(exc)}, evidence_ids)
+                def reject_worker(current):
+                    current.analysis_failures += 1
+                    current.last_analysis_rejection = artifact
+                    if current.analysis_failures >= 3:
+                        current.phase, current.stop_reason = "review", "analysis_contract_retry_limit"
+                self.update(reject_worker, "reject_analysis_worker:" + artifact)
+                return
         rejection = None
         if not analysis.evidence_ids or not set(analysis.evidence_ids) <= set(evidence_ids):
             rejection = "Analysis not grounded in supplied evidence; use only exact IDs from the output schema."
@@ -1494,17 +1773,23 @@ class Research:
                    "Use only supplied evidence IDs. A single benchmark does not prove causality or cross-project validity. "
                    "Every skill needs at least two relevant distinct observations. Do not invent a failure or recovery. "
                    "Uncertain claims stay unresolved. These drafts will not become active without evidence screening and human review."}
-        result, meta = self.worker.run("curator", payload, Curation, cancel_check=self.cancelled)
-        keys, reviewable = [], []
-        for draft in result.drafts:
-            if not set(draft.evidence_ids) <= set(sources):
-                raise ValueError("Curator invented evidence")
-            key = self.memory.propose(draft, state.project_id, state.batch)
-            if draft.kind == "timeline":
-                self.memory.screen(key)
-            elif key not in reviewable:
-                reviewable.append(key)
-            keys.append(key)
+        try:
+            result, meta = self.worker.run("curator", payload, Curation, cancel_check=self.cancelled)
+            keys, reviewable = [], []
+            for draft in result.drafts:
+                if not set(draft.evidence_ids) <= set(sources):
+                    raise ValueError("Curator invented evidence")
+                key = self.memory.propose(draft, state.project_id, state.batch)
+                if draft.kind == "timeline":
+                    self.memory.screen(key)
+                elif key not in reviewable:
+                    reviewable.append(key)
+                keys.append(key)
+        except (WorkerFailure, ValueError) as exc:
+            artifact = self.evidence.put("curation_skipped", {"reason": str(exc)[:600]}, sources)
+            self.update(lambda s: setattr(s, "phase", s.after_curation), "curation_skipped:" + artifact)
+            self.report()
+            return
         if reviewable:
             with ThreadPoolExecutor(max_workers=2) as pool:
                 reviews = [review["evidence"] for review in pool.map(self.review_memory, reviewable)]
@@ -1834,7 +2119,11 @@ class Research:
                     raise Conflict("Receipt changed while reconciling")
                 latest.status, latest.evidence = result["status"], artifact
                 latest.metrics, latest.error = result.get("metrics", {}), result.get("error")
-                if result["status"] != "infra_failed" and not latest.counted:
+                dec = triage_runtime_failure(result) if result["status"] != "succeeded" else None
+                if dec is not None:
+                    latest.failure_category = dec.category
+                    latest.non_scientific_failure = not dec.counts_budget
+                if (result["status"] == "succeeded" or (dec is not None and dec.counts_budget)) and not latest.counted:
                     current.used += 1
                     latest.counted = True
             self.store.change(collect, event="reconcile_measured_result")
@@ -2021,6 +2310,18 @@ class Research:
             rows += ["", "## Auto-refuted directions", ""]
             for target in state.auto_refuted_targets:
                 rows.append(f"- `{target}`")
+        if state.quarantined_targets or state.escalations:
+            rows += ["", "## Technical Alerts & Quarantined Branches (0 Scientific Budget Consumed)", ""]
+            if state.quarantined_targets:
+                rows.append("Quarantined targets (NOT scientifically refuted): " + ", ".join(f"`{t}`" for t in state.quarantined_targets))
+                rows.append("")
+            for esc in state.escalations:
+                rows.append(
+                    f"- [{esc.get('category')}] task=`{esc.get('task_id')}` target=`{esc.get('machine_target')}` "
+                    f"(system_wide={esc.get('system_wide')}, retries={esc.get('resource_retries')}, repairs={esc.get('runtime_repairs')}): "
+                    f"{esc.get('reason')} | Suggested action: {esc.get('suggested_human_action')}"
+                )
+            self._write_escalations(state)
         rows += ["", "## Memory candidates (not approved knowledge)", ""]
         if state.pending_review:
             rows.extend([f"Independent review pending: \u0000{state.pending_review}\u0000", ""])

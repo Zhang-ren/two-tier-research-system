@@ -109,6 +109,44 @@ def split_view(splits, split):
     return {"train": splits["train"], split: splits[split]}, splits["train"], splits[split]
 
 
+PASSTHROUGH_ENV_KEYS = (
+    "CUDA_VISIBLE_DEVICES",
+    "LOOP_PARADIGM_CACHE_DIR",
+    "LOOP_SHARED_CACHE_DIR",
+    "TORCH_HOME",
+    "HF_HOME",
+)
+
+
+def build_command_env(
+    directory: Path,
+    tmp: Path,
+    params_path: Path,
+    metrics_path: Path,
+    manifest: Path,
+    split: str,
+    seed: int,
+    base_environ: dict[str, str] | None = None,
+) -> dict[str, str]:
+    src_env = os.environ if base_environ is None else base_environ
+    env = {
+        "PATH": os.defpath + ":" + str(Path(sys.executable).parent),
+        "HOME": str(directory),
+        "TMPDIR": str(tmp),
+        "LANG": "en_US.UTF-8",
+        "LOOP_PARAMETERS": str(params_path),
+        "LOOP_METRICS": str(metrics_path),
+        "LOOP_SPLIT_MANIFEST": str(manifest),
+        "LOOP_SPLIT": split,
+        "LOOP_SEED": str(seed),
+    }
+    for key in PASSTHROUGH_ENV_KEYS:
+        val = src_env.get(key)
+        if val is not None and str(val) != "":
+            env[key] = str(val)
+    return env
+
+
 def run_command(root: Path, config: CommandExperiment, source: dict, code: str, seed: int,
                 split: str, logs: Path) -> dict:
     if split not in {"validation", "test"}:
@@ -135,10 +173,7 @@ def run_command(root: Path, config: CommandExperiment, source: dict, code: str, 
         atomic(params_path, canonical(parameters))
         tmp = directory / "tmp"
         tmp.mkdir()
-        env = {"PATH": os.defpath + ":" + str(Path(sys.executable).parent), "HOME": str(directory),
-               "TMPDIR": str(tmp), "LANG": "en_US.UTF-8",
-               "LOOP_PARAMETERS": str(params_path), "LOOP_METRICS": str(metrics_path),
-               "LOOP_SPLIT_MANIFEST": str(manifest), "LOOP_SPLIT": split, "LOOP_SEED": str(seed)}
+        env = build_command_env(directory, tmp, params_path, metrics_path, manifest, split, seed)
         if config.bridge_interpreter:
             from .bridge_runtime import run_bridge
             if set(visible) != {"folds"}:
@@ -186,6 +221,14 @@ def main():
         result["status"] = "succeeded"
     except Exception as exc:
         result = failed_result(exc, traceback.format_exc())
+        stderr_log = directory / "command.stderr.log"
+        if stderr_log.is_file():
+            try:
+                result["stderr_tail"] = stderr_log.read_text(encoding="utf-8", errors="replace")[-4000:]
+            except OSError:
+                pass
+        if isinstance(exc, subprocess.CalledProcessError):
+            result["returncode"] = exc.returncode
     atomic(directory / "result.json", canonical({**result, "request_sha256": request_id}))
 
 

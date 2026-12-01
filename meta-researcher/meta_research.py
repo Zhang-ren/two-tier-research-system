@@ -23,10 +23,18 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Literal
+
+try:
+    from filelock import FileLock
+except ImportError:  # pragma: no cover
+    FileLock = None
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -49,10 +57,12 @@ from review_board import render_review_board, serve_review_board
 
 _SYS_CFG = load_system_config()
 _THIS_DIR = Path(__file__).resolve().parent
+_HISTORY_THREAD_LOCK = threading.Lock()
 
 
-def _resolve_loop_bin() -> Path:
-    configured = _SYS_CFG["paths"].get("loop_bin") or ""
+def _resolve_loop_bin(cfg: dict | None = None) -> Path:
+    c = cfg or _SYS_CFG
+    configured = (c.get("paths", {}).get("loop_bin") or "").strip()
     if configured:
         return Path(configured).expanduser()
     found = shutil.which("loop-research")
@@ -64,19 +74,44 @@ def _resolve_loop_bin() -> Path:
     return Path("loop-research")
 
 
-def _resolve_agy_bin() -> str:
-    return shutil.which("agy") or (_SYS_CFG["paths"].get("agy_bin") or "agy")
+def _resolve_agy_bin(cfg: dict | None = None) -> str:
+    c = cfg or _SYS_CFG
+    configured = (c.get("paths", {}).get("agy_bin") or "").strip()
+    if configured:
+        return str(Path(configured).expanduser())
+    return shutil.which("agy") or "agy"
 
 
-def _resolve_harness_dir(goal: dict | None = None) -> Path | None:
-    raw = (goal or {}).get("frozen_harness_dir") or _SYS_CFG["paths"].get("harness_dir") or ""
+def _resolve_harness_dir(goal: dict | None = None, cfg: dict | None = None) -> Path | None:
+    c = cfg or _SYS_CFG
+    raw = (goal or {}).get("frozen_harness_dir") or c.get("paths", {}).get("harness_dir") or ""
     raw = str(raw).strip()
     return Path(raw).expanduser().resolve() if raw else None
 
 
-def _resolve_experiment_python() -> str:
-    configured = (_SYS_CFG["paths"].get("experiment_python") or "").strip()
-    return configured or sys.executable
+def _resolve_experiment_python(cfg: dict | None = None) -> str:
+    c = cfg or _SYS_CFG
+    configured = (c.get("paths", {}).get("experiment_python") or "").strip()
+    return str(Path(configured).expanduser()) if configured else sys.executable
+
+
+def _resolve_workspace_runtime(workspace: Path | None = None) -> tuple[dict, Path, str, str]:
+    cfg = load_system_config(workspace)
+    return cfg, _resolve_loop_bin(cfg), _resolve_agy_bin(cfg), _resolve_experiment_python(cfg)
+
+
+def _load_workspace_goal(workspace: Path, goal_path: Path | None = None) -> dict:
+    if goal_path is not None and goal_path.is_file():
+        return json.loads(goal_path.read_text(encoding="utf-8"))
+    for candidate_file in (workspace / "paradigm_queue.json", workspace / "proposal_draft.json"):
+        if candidate_file.is_file():
+            try:
+                gfile = json.loads(candidate_file.read_text(encoding="utf-8")).get("goal_file")
+                if gfile and Path(gfile).is_file():
+                    return json.loads(Path(gfile).read_text(encoding="utf-8"))
+            except Exception:
+                pass
+    return {}
 
 
 LOOP_BIN = _resolve_loop_bin()
@@ -129,6 +164,10 @@ class ParadigmProposal(Strict):
     agent_response_to_feedback: str = Field(default="", max_length=1200)
 
 
+class QueryPlan(Strict):
+    queries: list[str] = Field(min_length=1, max_length=3)
+
+
 class SurveyProposal(Strict):
     diagnosis_of_past_failures: str = Field(min_length=20, max_length=3000)
     hardware_scheduling_strategy: str = Field(min_length=20, max_length=1500)
@@ -139,9 +178,21 @@ class SurveyProposal(Strict):
 
 def atomic_json(path: Path, data: dict | list) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     tmp.replace(path)
+
+
+def _compact_prompt_for_cli(prompt: str, max_bytes: int = 110_000) -> str:
+    """Keep `--print=...` safely below Linux MAX_ARG_STRLEN (131,072 bytes) to prevent Errno 7."""
+    encoded = prompt.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return prompt
+    head_budget = int(max_bytes * 0.70)
+    tail_budget = max_bytes - head_budget - 128
+    head = encoded[:head_budget].decode("utf-8", errors="ignore")
+    tail = encoded[-tail_budget:].decode("utf-8", errors="ignore") if tail_budget > 0 else ""
+    return f"{head}\n...[truncated {len(encoded) - max_bytes} bytes to stay below Linux CLI arg limit]...\n{tail}"
 
 
 def probe_hardware(workspace: Path | None = None) -> dict:
@@ -330,22 +381,25 @@ def call_agy_structured(
     stage: str = "survey",
     health_path: Path | None = None,
     timeout: int = 360,
+    workspace: Path | None = None,
 ) -> dict:
     work_dir.mkdir(parents=True, exist_ok=True)
     schema_path = work_dir / "schema.json"
     atomic_json(schema_path, strict_schema(schema_model))
     hpath = health_path or (work_dir.parent.parent / "model_health.json")
+    cfg, _, agy_bin, _ = _resolve_workspace_runtime(workspace)
+    stage_chain = cfg.get("model_chains", {}).get(stage)
+    safe_prompt = _compact_prompt_for_cli(prompt)
 
     def _build(model: str) -> list[str]:
         return [
-            AGY_BIN,
-            "--mode", "plan",
+            agy_bin,
             "--model", model,
             "--output-format", "json",
             "--json-schema", str(schema_path),
             "--disable-slash-commands",
             "--print-timeout", f"{timeout}s",
-            f"--print={prompt}",
+            f"--print={safe_prompt}",
         ]
 
     proc, actual_model, attempts = run_agy_with_failover(
@@ -354,6 +408,7 @@ def call_agy_structured(
         cwd=work_dir,
         timeout=timeout,
         health_path=hpath,
+        chain=stage_chain,
     )
     (work_dir / "stdout.json").write_text(proc.stdout, encoding="utf-8")
     (work_dir / "stderr.log").write_text(proc.stderr, encoding="utf-8")
@@ -414,12 +469,36 @@ def cmd_survey(
     history_path = workspace / "paradigm_history.json"
     history = json.loads(history_path.read_text()) if history_path.is_file() else []
     kb = load_shared_kb_summary(Path(goal["shared_memory_dir"]) if goal.get("shared_memory_dir") else None)
+    def _plan_english_queries(g: dict) -> list[str]:
+        q_prompt = (
+            "Generate 2-3 concise English academic search queries (4-8 words each) for OpenAlex/arXiv "
+            "to survey state-of-the-art methods for the following research goal (which may be written in Chinese or English). "
+            "Focus strictly on general scientific method terms, never private filenames. Return ONLY valid JSON.\n\n"
+            + json.dumps({
+                "project_title": g.get("project_title") or g.get("title") or "",
+                "research_objective": g.get("research_objective") or g.get("high_level_goal") or "",
+                "known_refuted_approaches": g.get("known_refuted_approaches", [])[:6],
+            }, ensure_ascii=False, indent=2)
+        )
+        q_dir = workspace / "surveys" / f"queries-{int(time.time())}"
+        res = call_agy_structured(
+            q_prompt,
+            QueryPlan,
+            q_dir,
+            stage="survey",
+            health_path=workspace / "model_health.json",
+            timeout=60,
+            workspace=workspace,
+        )
+        return list(res.get("queries") or [])
+
     live_lit = collect_live_literature(
         goal,
         workspace,
         offline=offline,
         max_papers=max_papers,
         timeout_seconds=lit_timeout,
+        query_planner_fn=_plan_english_queries,
     )
     live_lit_prompt = format_live_literature_for_prompt(live_lit)
 
@@ -456,7 +535,7 @@ def cmd_survey(
     )
     survey_dir = workspace / "surveys" / f"round-{int(time.time())}"
     draft = call_agy_structured(
-        prompt, SurveyProposal, survey_dir, stage="survey", health_path=workspace / "model_health.json", timeout=420
+        prompt, SurveyProposal, survey_dir, stage="survey", health_path=workspace / "model_health.json", timeout=420, workspace=workspace
     )
     draft["literature_survey"] = verify_survey_literature(draft.get("literature_survey", []), live_lit)
     draft["live_literature_meta"] = {
@@ -485,13 +564,13 @@ def cmd_survey(
 
 def cmd_revise(goal_path: Path, workspace: Path, feedback_path: Path | None = None, note: str | None = None) -> dict:
     """Stage B: Incorporate user HTML annotations / Q&A answers / chat notes and re-render the Review Board."""
-    verify_global_harness()
+    goal = json.loads(goal_path.read_text(encoding="utf-8"))
+    verify_global_harness(goal)
     hw = probe_hardware(workspace)
     draft_path = workspace / "proposal_draft.json"
     if not draft_path.is_file():
         raise RuntimeError(f"No proposal_draft.json in {workspace}. Run `survey` first.")
     prev_draft = json.loads(draft_path.read_text(encoding="utf-8"))
-    goal = json.loads(goal_path.read_text(encoding="utf-8"))
     history_path = workspace / "paradigm_history.json"
     history = json.loads(history_path.read_text()) if history_path.is_file() else []
 
@@ -531,7 +610,7 @@ def cmd_revise(goal_path: Path, workspace: Path, feedback_path: Path | None = No
     )
     rev_dir = workspace / "revisions" / f"rev-{rev_num + 1}-{int(time.time())}"
     revised = call_agy_structured(
-        prompt, SurveyProposal, rev_dir, stage="revise", health_path=workspace / "model_health.json", timeout=420
+        prompt, SurveyProposal, rev_dir, stage="revise", health_path=workspace / "model_health.json", timeout=420, workspace=workspace
     )
     live_lit_path = workspace / "live_literature.json"
     live_lit = json.loads(live_lit_path.read_text(encoding="utf-8")) if live_lit_path.is_file() else {}
@@ -628,6 +707,7 @@ def cmd_approve(workspace: Path, approved_by: str = "user", backend_mode: str | 
 
 def cmd_build(workspace: Path, paradigm_id: str, goal_path: Path, *, timeout: int = 900, skip_approval: bool = False) -> Path:
     require_approval(workspace, paradigm_id, skip_approval=skip_approval)
+    cfg, loop_bin, agy_bin, exp_python = _resolve_workspace_runtime(workspace)
     hw = probe_hardware(workspace)
     queue = json.loads((workspace / "paradigm_queue.json").read_text())
     goal = json.loads(goal_path.read_text(encoding="utf-8"))
@@ -638,7 +718,11 @@ def cmd_build(workspace: Path, paradigm_id: str, goal_path: Path, *, timeout: in
 
     repo_dir = (workspace / "paradigms" / paradigm_id).resolve()
     repo_dir.mkdir(parents=True, exist_ok=True)
-    hdir = _resolve_harness_dir(goal)
+    shared_cache_dir = (workspace / "shared_cache").resolve()
+    paradigm_cache_dir = (shared_cache_dir / paradigm_id).resolve()
+    paradigm_cache_dir.mkdir(parents=True, exist_ok=True)
+
+    hdir = _resolve_harness_dir(goal, cfg)
     split_src = goal.get("split_manifest_source") or (str(hdir / "splits.json") if hdir and (hdir / "splits.json").is_file() else "")
     if split_src and Path(split_src).expanduser().is_file():
         shutil.copy2(Path(split_src).expanduser(), repo_dir / "splits.json")
@@ -660,8 +744,18 @@ def cmd_build(workspace: Path, paradigm_id: str, goal_path: Path, *, timeout: in
     )
     shared_mem = goal.get("shared_memory_dir") or str((workspace / "shared_research_memory").resolve())
     project_key = goal.get("project_key", "research-project")
+    v3_cfg = cfg.get("tier1_v3_defaults", {})
+    v3_settings_str = (
+        f"`max_batches: {v3_cfg.get('max_batches', 3)}`, `max_experiments: {v3_cfg.get('max_experiments', 9)}`, "
+        f"`branches: {v3_cfg.get('branches', 3)}`, `concurrency: {v3_cfg.get('concurrency', 1)}`, "
+        f"`frontier_size: {v3_cfg.get('frontier_size', 4)}`, `pareto_frontier: {str(bool(v3_cfg.get('pareto_frontier', True))).lower()}`, "
+        f"`intervention_mode: \"{v3_cfg.get('intervention_mode', 'coupled')}\"`, "
+        f"`coder_self_repair_attempts: {v3_cfg.get('coder_self_repair_attempts', 2)}`, "
+        f"`auto_apply_refutations: {str(bool(v3_cfg.get('auto_apply_refutations', True))).lower()}`, "
+        f"`independent_review: {str(bool(v3_cfg.get('independent_review', True))).lower()}`"
+    )
 
-    builder_prompt = (
+    builder_prompt = _compact_prompt_for_cli(
         f"You are the Tier-2 Autonomous Paradigm Builder. Build a clean, self-contained, Git-tracked experiment "
         f"repository inside `{repo_dir}` for the following USER-APPROVED strategic paradigm:\n\n"
         + json.dumps(proposal, ensure_ascii=False, indent=2)
@@ -673,26 +767,28 @@ def cmd_build(workspace: Path, paradigm_id: str, goal_path: Path, *, timeout: in
         + f"3. `{entry_script}` MUST read `LOOP_PARAMETERS`, `LOOP_SPLIT_MANIFEST`, `LOOP_METRICS`, `LOOP_SEED` from env, "
         f"respect `CUDA_VISIBLE_DEVICES` (use `cuda:0` when CUDA is available), strictly enforce `{eval_proto}`, "
         "and write `{\"metrics\": ..., \"fold_results\": ...}` to `LOOP_METRICS`.\n"
-        f"4. Create `smoke_check.py` (reads `LOOP_PARAMETERS_JSON`, verifies inputs & 1-step forward pass in <15s).\n"
-        f"5. Create `study_spec.json` for `loop-research-agy` with:\n"
+        f"4. PERSISTENT CACHE RULE (CRITICAL): Tier-1 runs each candidate inside an ephemeral `checkout-*/repo/` temp directory that is deleted immediately after exit. "
+        f"NEVER write large precomputed features/embeddings/checkpoints under `Path(__file__).resolve().parent`! "
+        f"MUST write and read persistent caches inside `Path(os.environ.get('LOOP_PARADIGM_CACHE_DIR', '{paradigm_cache_dir}'))` "
+        f"(and read cross-paradigm caches from `LOOP_SHARED_CACHE_DIR` if needed) using atomic `.tmp` + `os.replace()` writes.\n"
+        f"5. Create `smoke_check.py` (reads `LOOP_PARAMETERS_JSON`, verifies inputs & 1-step forward pass in <15s).\n"
+        f"6. Create `study_spec.json` for `loop-research-agy` with:\n"
         f"   - `command_experiment.repository = \"{repo_dir}\"`, `revision = \"HEAD\"`, "
-        f"`command = [\"{EXPERIMENT_PYTHON}\", \"{entry_script}\"]`, `smoke_command = [\"{EXPERIMENT_PYTHON}\", \"smoke_check.py\"]`, `split_manifest = \"splits.json\"`\n"
+        f"`command = [\"{exp_python}\", \"{entry_script}\"]`, `smoke_command = [\"{exp_python}\", \"smoke_check.py\"]`, `split_manifest = \"splits.json\"`\n"
         f"   - `metrics` and `metric_policy`: {metric_guidance}\n"
-        f"   - V3 settings: `max_batches: 3`, `max_experiments: 9`, `branches: 3`, `concurrency: 1`, `frontier_size: 4`, `pareto_frontier: true`, "
-        f"`intervention_mode: \"coupled\"`, `coder_self_repair_attempts: 2`, `auto_apply_refutations: true`, `independent_review: true`, "
+        f"   - V3 settings (from system_config.json): {v3_settings_str}, "
         f"`project_key: \"{project_key}\"`, `shared_memory_dir: \"{shared_mem}\"`.\n"
-        f"6. Initialize git in `{repo_dir}`, commit all files, and verify BOTH synchronously (<20s each):\n"
-        f"   - `{LOOP_BIN} preflight {repo_dir}/study_spec.json` returns `status: ready`\n"
-        f"   - `LOOP_PARAMETERS_JSON=<baseline> {EXPERIMENT_PYTHON} {repo_dir}/smoke_check.py` exits 0.\n"
-        f"7. CRITICAL EXECUTION CONSTRAINT: NEVER launch background tasks or run full `{entry_script}` during build (that triggers print_timeout). Keep every shell command fast (<20s) and synchronous, commit cleanly, and reply with a short confirmation immediately."
+        f"7. Initialize git in `{repo_dir}`, commit all files, and verify BOTH synchronously (<20s each):\n"
+        f"   - `{loop_bin} preflight {repo_dir}/study_spec.json` returns `status: ready`\n"
+        f"   - `LOOP_PARAMETERS_JSON=<baseline> {exp_python} {repo_dir}/smoke_check.py` exits 0.\n"
+        f"8. CRITICAL EXECUTION CONSTRAINT: NEVER launch background tasks or run full `{entry_script}` during build (that triggers print_timeout). Keep every shell command fast (<20s) and synchronous, commit cleanly, and reply with a short confirmation immediately."
     )
     log_dir = workspace / "build_logs" / paradigm_id
     log_dir.mkdir(parents=True, exist_ok=True)
     proc, actual_model, attempts = run_agy_with_failover(
         stage="build",
         build_cmd=lambda m: [
-            AGY_BIN,
-            "--mode", "auto",
+            agy_bin,
             "--model", m,
             "--dangerously-skip-permissions",
             "--add-dir", str(repo_dir),
@@ -703,6 +799,7 @@ def cmd_build(workspace: Path, paradigm_id: str, goal_path: Path, *, timeout: in
         cwd=repo_dir,
         timeout=timeout,
         health_path=workspace / "model_health.json",
+        chain=cfg.get("model_chains", {}).get("build"),
     )
     (log_dir / "stdout.json").write_text(proc.stdout, encoding="utf-8")
     (log_dir / "stderr.log").write_text(proc.stderr, encoding="utf-8")
@@ -711,7 +808,7 @@ def cmd_build(workspace: Path, paradigm_id: str, goal_path: Path, *, timeout: in
     if proc.returncode != 0:
         raise RuntimeError(f"Builder agy failed on {actual_model} for {paradigm_id} (exit {proc.returncode}): {proc.stderr[:500]}")
     preflight = subprocess.run(
-        [str(LOOP_BIN), "preflight", str(repo_dir / "study_spec.json")],
+        [str(loop_bin), "preflight", str(repo_dir / "study_spec.json")],
         capture_output=True, text=True, check=False, timeout=60,
     )
     if preflight.returncode != 0 or '"status": "ready"' not in preflight.stdout:
@@ -720,12 +817,14 @@ def cmd_build(workspace: Path, paradigm_id: str, goal_path: Path, *, timeout: in
     return repo_dir
 
 
-def cmd_repair_build(workspace: Path, paradigm_id: str, stderr_text: str, *, timeout: int = 420) -> None:
+def cmd_repair_build(workspace: Path, paradigm_id: str, stderr_text: str, *, timeout: int = 420, goal: dict | None = None) -> None:
+    cfg, _, agy_bin, _ = _resolve_workspace_runtime(workspace)
+    resolved_goal = goal if goal is not None else _load_workspace_goal(workspace)
     repo_dir = (workspace / "paradigms" / paradigm_id).resolve()
-    repair_prompt = (
+    repair_prompt = _compact_prompt_for_cli(
         f"You are repairing a freshly built paradigm repository at `{repo_dir}` whose baseline `loop-research init` failed.\n"
         f"ONLY edit files inside `{repo_dir}`. NEVER touch any frozen evaluation harness or read-only dataset directories.\n"
-        f"If the failure is a timeout (e.g. >1800s), optimize training efficiency (e.g., batch size, fewer redundant inner-loop epochs/seeds, or vectorized GPU batching) so full validation finishes comfortably within <300s without sacrificing validation strictness.\n"
+        f"If the failure is a timeout (e.g. >1800s), ensure large caches use `LOOP_PARADIGM_CACHE_DIR` with atomic `.tmp` + `os.replace()` writes, and optimize training efficiency so full validation finishes comfortably within budget.\n"
         f"IMPORTANT EXECUTION CONSTRAINT: Do NOT run the full experiment script or leave any background process running inside this repair turn (that triggers print_timeout). Only inspect/edit files, run `smoke_check.py` (<15s) synchronously, `git add` & `git commit` your fix in `{repo_dir}`, and reply briefly so `loop-research init` can run the full baseline next.\n"
         f"Init diagnostic logs:\n{stderr_text[-3000:]}\n\n"
         f"Fix the issue (or review & commit any pending uncommitted repair edits if already sound), verify `smoke_check.py` passes, commit to git in `{repo_dir}`, and exit immediately."
@@ -733,15 +832,16 @@ def cmd_repair_build(workspace: Path, paradigm_id: str, stderr_text: str, *, tim
     proc, actual_model, _ = run_agy_with_failover(
         stage="repair",
         build_cmd=lambda m: [
-            AGY_BIN, "--mode", "auto", "--model", m, "--dangerously-skip-permissions",
+            agy_bin, "--model", m, "--dangerously-skip-permissions",
             "--add-dir", str(repo_dir), "--output-format", "json",
             "--print-timeout", f"{timeout}s", f"--print={repair_prompt}",
         ],
         cwd=repo_dir,
         timeout=timeout,
         health_path=workspace / "model_health.json",
+        chain=cfg.get("model_chains", {}).get("repair"),
     )
-    verify_global_harness()
+    verify_global_harness(resolved_goal)
     if proc.returncode != 0:
         raise RuntimeError(f"Builder self-repair failed on {actual_model} for {paradigm_id}: {proc.stderr[:500]}")
 
@@ -755,8 +855,9 @@ def cmd_execute(
     skip_approval: bool = False,
 ) -> dict:
     approval = require_approval(workspace, paradigm_id, skip_approval=skip_approval)
-    verify_global_harness()
-    cfg = load_system_config(workspace)
+    goal_cfg = _load_workspace_goal(workspace)
+    verify_global_harness(goal_cfg)
+    cfg, loop_bin, _, _ = _resolve_workspace_runtime(workspace)
     active_mode = backend_mode or approval.get("execution_backend_mode") or cfg["execution_backend_mode"]
     dsh_roles = resolve_dsh_roles(cfg, active_mode)
     codex_roles = resolve_codex_roles(cfg, active_mode)
@@ -765,17 +866,26 @@ def cmd_execute(
     repo_dir = (workspace / "paradigms" / paradigm_id).resolve()
     spec_path = repo_dir / "study_spec.json"
     run_dir = (workspace / "runs" / paradigm_id).resolve()
+    shared_cache_dir = (workspace / "shared_cache").resolve()
+    paradigm_cache_dir = (shared_cache_dir / paradigm_id).resolve()
+    paradigm_cache_dir.mkdir(parents=True, exist_ok=True)
+
     env = dict(os.environ)
     tier1_chain = cfg["model_chains"]["tier1"]
     env["LOOP_AGY_MODEL"] = tier1_chain[0]
     env["LOOP_AGY_FALLBACK_MODELS"] = ",".join(tier1_chain[1:])
     env["LOOP_AGY_HEALTH_FILE"] = str((workspace / "model_health.json").resolve())
+    env["LOOP_PARADIGM_CACHE_DIR"] = str(paradigm_cache_dir)
+    env["LOOP_SHARED_CACHE_DIR"] = str(shared_cache_dir)
     env["LOOP_DSH_ROLES"] = ",".join(dsh_roles)
-    env["LOOP_DSH_BINARY"] = cfg["dsh_settings"]["dsh_binary"]
-    env["LOOP_DSH_ENV_FILE"] = cfg["dsh_settings"]["dsh_env_file"]
+    dsh_bin_raw = str(cfg["dsh_settings"].get("dsh_binary") or "").strip()
+    dsh_env_raw = str(cfg["dsh_settings"].get("dsh_env_file") or "").strip()
+    env["LOOP_DSH_BINARY"] = str(Path(dsh_bin_raw).expanduser()) if dsh_bin_raw else ""
+    env["LOOP_DSH_ENV_FILE"] = str(Path(dsh_env_raw).expanduser()) if dsh_env_raw else str(Path.home() / ".dsh" / ".env")
     env["LOOP_DSH_TIMEOUT"] = str(cfg["dsh_settings"]["dsh_timeout_seconds"])
     env["LOOP_CODEX_ROLES"] = ",".join(codex_roles)
-    env["LOOP_CODEX_BINARY"] = str(codex_cfg.get("codex_binary") or shutil.which("codex") or "")
+    codex_bin_raw = str(codex_cfg.get("codex_binary") or shutil.which("codex") or "").strip()
+    env["LOOP_CODEX_BINARY"] = str(Path(codex_bin_raw).expanduser()) if codex_bin_raw else ""
     env["LOOP_CODEX_MODEL"] = str(codex_cfg.get("codex_model") or "")
     env["LOOP_CODEX_TIMEOUT"] = str(codex_cfg.get("codex_timeout_seconds", 180))
     env["LOOP_CODEX_SANDBOX"] = str(codex_cfg.get("codex_sandbox", "read-only"))
@@ -783,6 +893,7 @@ def cmd_execute(
         env["CUDA_VISIBLE_DEVICES"] = str(gpu_index)
     print(
         f"=== EXECUTING {paradigm_id} | mode={active_mode} | GPU={gpu_index} "
+        f"| cache={paradigm_cache_dir} "
         f"| agy_chain={' -> '.join(tier1_chain)} "
         f"| dsh_roles={env['LOOP_DSH_ROLES'] or '<disabled>'} "
         f"| codex_roles={env['LOOP_CODEX_ROLES'] or '<disabled>'} ===",
@@ -796,7 +907,7 @@ def cmd_execute(
             if run_dir.exists() and not (run_dir / "state.json").is_file():
                 shutil.rmtree(run_dir)
             init_proc = subprocess.run(
-                [str(LOOP_BIN), "init", str(spec_path), str(run_dir)],
+                [str(loop_bin), "init", str(spec_path), str(run_dir)],
                 env=env, capture_output=True, text=True, check=False,
             )
             if init_proc.stdout:
@@ -816,21 +927,21 @@ def cmd_execute(
             err_text = "\n---\n".join(p for p in parts if p.strip())
             if attempt < 2:
                 print(f"=== TIER-2 AUTO-REPAIRING {paradigm_id} (attempt {attempt + 1}) ===", flush=True)
-                cmd_repair_build(workspace, paradigm_id, err_text)
+                cmd_repair_build(workspace, paradigm_id, err_text, goal=goal_cfg)
             else:
                 raise RuntimeError(f"loop-research init failed after self-repair for {paradigm_id}:\n{err_text}")
-    subprocess.run([str(LOOP_BIN), "run", str(run_dir), "--interval", "3", "--max-ticks", "0"], env=env, check=True)
-    verify_global_harness()
+    subprocess.run([str(loop_bin), "run", str(run_dir), "--interval", "3", "--max-ticks", "0"], env=env, check=True)
+    verify_global_harness(goal_cfg)
 
     state = json.loads((run_dir / "state.json").read_text())
     graph = json.loads((run_dir / "graph.json").read_text()) if (run_dir / "graph.json").is_file() else {}
+    esc_path = run_dir / "escalations.json"
+    esc_doc = json.loads(esc_path.read_text(encoding="utf-8")) if esc_path.is_file() else {}
+    quarantined_targets = list(state.get("quarantined_targets") or esc_doc.get("quarantined_targets") or [])
+    escalations = list(state.get("escalations") or esc_doc.get("escalations") or [])
+    unrecoverable_tech = int(state.get("unrecoverable_tech_failures", esc_doc.get("unrecoverable_tech_failures", len(escalations))))
+
     best_metrics = state.get("best_metrics") or {}
-    draft_path = workspace / "proposal_draft.json"
-    goal_cfg: dict = {}
-    if draft_path.is_file():
-        gfile = json.loads(draft_path.read_text(encoding="utf-8")).get("goal_file")
-        if gfile and Path(gfile).is_file():
-            goal_cfg = json.loads(Path(gfile).read_text(encoding="utf-8"))
     primary_metric = goal_cfg.get("target_metric") or next(iter(best_metrics.keys()), "primary_score")
     direction = str(goal_cfg.get("metric_direction", "maximize")).lower()
     baseline_val = goal_cfg.get("baseline_score")
@@ -849,9 +960,9 @@ def cmd_execute(
     verdict: Literal["goal_met", "promising", "interrupted", "falsified"]
     if state.get("stop_reason") in {"validation_targets_met", "offline_targets_met"}:
         verdict = "goal_met"
-    elif state.get("stop_reason") == "infrastructure_retry_limit":
+    elif state.get("stop_reason") in {"infrastructure_retry_limit", "infra_circuit_breaker"}:
         verdict = "interrupted"
-    elif state.get("stop_reason") == "paradigm_pivot":
+    elif state.get("stop_reason") in {"paradigm_pivot", "paradigm_pivot_triggered"}:
         verdict = "falsified"
     elif baseline_val is not None:
         improved = (best_primary < baseline_val) if direction.startswith("min") else (best_primary > baseline_val)
@@ -873,15 +984,20 @@ def cmd_execute(
         "frontier_size": len(state.get("frontier", [])),
         "graph_nodes": len(graph.get("nodes", {})),
         "auto_refuted_targets": state.get("auto_refuted_targets", []),
+        "quarantined_targets": quarantined_targets,
+        "unrecoverable_tech_failures": unrecoverable_tech,
+        "escalations": escalations,
         "verdict": verdict,
         "finished_at": time.time(),
     }
     history_path = workspace / "paradigm_history.json"
-    history = json.loads(history_path.read_text()) if history_path.is_file() else []
-    history = [h for h in history if h["paradigm_id"] != paradigm_id] + [record]
-    atomic_json(history_path, history)
-    if (workspace / "proposal_draft.json").is_file():
-        render_review_board(workspace)
+    lock_ctx = FileLock(str(history_path) + ".lock") if FileLock is not None else nullcontext()
+    with _HISTORY_THREAD_LOCK, lock_ctx:
+        history = json.loads(history_path.read_text()) if history_path.is_file() else []
+        history = [h for h in history if h["paradigm_id"] != paradigm_id] + [record]
+        atomic_json(history_path, history)
+        if (workspace / "proposal_draft.json").is_file():
+            render_review_board(workspace)
     print(json.dumps(record, ensure_ascii=False, indent=2))
     return record
 
@@ -928,6 +1044,8 @@ def cmd_auto(
                 cmd_build(workspace, chosen["id"], goal_path, skip_approval=skip_approval)
         for wave_start in range(0, len(candidates), gpu_count):
             wave = candidates[wave_start:wave_start + gpu_count]
+            wave_goal_met: str | None = None
+            wave_errors: list[tuple[str, Exception]] = []
             with ThreadPoolExecutor(max_workers=len(wave)) as pool:
                 futs = {
                     pool.submit(
@@ -936,10 +1054,21 @@ def cmd_auto(
                     for idx, p in enumerate(wave)
                 }
                 for fut in as_completed(futs):
-                    res = fut.result()
+                    p = futs[fut]
+                    try:
+                        res = fut.result()
+                    except Exception as exc:
+                        wave_errors.append((p["id"], exc))
+                        print(f"=== PARADIGM {p['id']} FAILED WITH EXCEPTION: {exc} (continuing sibling GPU(s)) ===", flush=True)
+                        continue
                     if res["verdict"] == "goal_met":
-                        print(f"=== GOAL MET BY PARADIGM {res['paradigm_id']} ===", flush=True)
-                        return
+                        wave_goal_met = res["paradigm_id"]
+                        print(f"=== GOAL MET BY PARADIGM {wave_goal_met} (waiting cleanly for in-flight sibling GPU(s) to finish wave) ===", flush=True)
+            if wave_goal_met:
+                return
+            if wave_errors:
+                summary = "; ".join(f"{pid}: {exc}" for pid, exc in wave_errors)
+                raise RuntimeError(f"One or more parallel paradigms failed in wave: {summary}")
         return
 
     for chosen in candidates:

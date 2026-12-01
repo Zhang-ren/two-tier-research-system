@@ -291,6 +291,51 @@ def test_workflow_with_gantt_and_sop() -> None:
         assert mrot.cleanup_agy_conversation("agy", "--older-than 1d") is False
         assert mrot.cleanup_agy_conversation("agy", "") is False
 
+        # 9. Tier-2 hardening checks: newly-cooled bucket skip, TimeoutExpired failover, 110KB compaction, Chinese query planner hook, & goal_template rendering
+        big = "x" * 150_000
+        compacted = mr._compact_prompt_for_cli(big, max_bytes=110_000)
+        assert len(compacted.encode("utf-8")) <= 110_500 and "truncated" in compacted
+
+        zh_goal = {"project_title": "基于图神经网络的蛋白质结合位点预测", "research_objective": "提升测试集 AUROC 并防止数据泄漏"}
+        assert ll.needs_llm_query_translation(zh_goal, ll.derive_literature_queries(zh_goal)) is True
+        planned_called = []
+        off_zh = ll.collect_live_literature(
+            zh_goal, ws, offline=True,
+            query_planner_fn=lambda g: (planned_called.append(g), ["graph neural network protein binding site"])[1],
+        )
+        assert off_zh["status"] == "offline_skipped" and not planned_called  # offline skips LLM planner too
+
+        # Bucket skip + TimeoutExpired failover test via monkeypatched subprocess.run
+        import subprocess as _sp
+        calls_seen = []
+        orig_run = _sp.run
+        def _fake_run(cmd, **kw):
+            model = cmd[cmd.index("--model") + 1]
+            calls_seen.append(model)
+            if model == "gemini-4-hydrogen-high":
+                return _sp.CompletedProcess(cmd, 1, stdout="", stderr="RESOURCE_EXHAUSTED code 429 Resets in 10m")
+            if model == "claude-opus-5-5-medium":
+                return _sp.CompletedProcess(cmd, 0, stdout='{"status":"SUCCESS"}', stderr="")
+            raise AssertionError(f"Should have skipped cooled gemini bucket model: {model}")
+        _sp.run = _fake_run
+        try:
+            proc, chosen_m, atts = mrot.run_agy_with_failover(
+                stage="survey",
+                build_cmd=lambda m: ["agy", "--model", m],
+                cwd=ws,
+                timeout=30,
+                health_path=ws / "health_skip_test.json",
+                chain=["gemini-4-hydrogen-high", "gemini-4-argon-medium", "claude-opus-5-5-medium"],
+            )
+            assert proc.returncode == 0 and chosen_m == "claude-opus-5-5-medium"
+            assert calls_seen == ["gemini-4-hydrogen-high", "claude-opus-5-5-medium"]
+            assert any(a["status"] == "skipped_cooled_bucket" for a in atts)
+        finally:
+            _sp.run = orig_run
+
+        # Verify review_board renders generic goal_template.json fields (`research_objective` & `hard_constraints`)
+        assert "Replace with Your Research Topic" in board2_html or "Describe your high-level scientific goal" in board2_html
+
         print("ALL_UPGRADED_WORKFLOW_TESTS_PASSED")
 
 

@@ -193,3 +193,57 @@ def test_agy_worker_cleans_up_only_exact_uuid_after_exit(tmp_path: Path, monkeyp
     assert _cleanup_agy_conversation(str(fake_agy), "not-a-uuid") is False
     monkeypatch.setenv("LOOP_KEEP_AGY_CONVERSATIONS", "1")
     assert _cleanup_agy_conversation(str(fake_agy), uuid_val) is False
+
+
+def test_dsh_env_file_expands_tilde_home_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from loop_research.workers import _load_dsh_env_file
+    fake_home = tmp_path / "home"
+    (fake_home / ".dsh").mkdir(parents=True)
+    (fake_home / ".dsh" / ".env").write_text("export DEEPSEEK_API_KEY='sk-tilde-ok'\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("LOOP_DSH_ENV_FILE", "~/.dsh/.env")
+    loaded = _load_dsh_env_file()
+    assert loaded.get("DEEPSEEK_API_KEY") == "sk-tilde-ok"
+
+
+def test_agy_worker_fails_over_on_invalid_json_and_skips_cooled_bucket(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    calls_log = tmp_path / "calls.log"
+    health_file = tmp_path / "model_health.json"
+    fake_agy = tmp_path / "fake-agy-failover"
+    fake_agy.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "if args[:2] == ['conversations', 'clean']:\n"
+        "    sys.exit(0)\n"
+        "model = args[args.index('--model') + 1] if '--model' in args else 'none'\n"
+        f"with open({str(calls_log)!r}, 'a', encoding='utf-8') as f: f.write(model + '\\n')\n"
+        "if model == 'gemini-4-neon-medium':\n"
+        "    print(json.dumps({'status': 'SUCCESS', 'response': '{truncated_json'}))\n"
+        "    sys.exit(0)\n"
+        "if model == 'gemini-4-hydrogen-medium':\n"
+        "    sys.stderr.write('RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 20m.\\n')\n"
+        "    sys.exit(1)\n"
+        "if model == 'gemini-4-flash':\n"
+        "    raise AssertionError('Should have skipped same cooled gemini_bucket model!')\n"
+        "print(json.dumps({'status': 'SUCCESS', 'structured_output': {'answer': 'recovered', 'score': 77}}))\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(fake_agy.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("LOOP_AGY_BINARY", str(fake_agy))
+    monkeypatch.setenv("LOOP_AGY_HEALTH_FILE", str(health_file))
+    monkeypatch.setenv("LOOP_AGY_MODEL", "gemini-4-neon-medium")
+    monkeypatch.setenv("LOOP_AGY_FALLBACK_MODELS", "gemini-4-hydrogen-medium,gemini-4-flash,claude-sonnet-5-5-medium")
+    monkeypatch.delenv("LOOP_DSH_ROLES", raising=False)
+    monkeypatch.delenv("LOOP_CODEX_ROLES", raising=False)
+
+    worker = AgyWorker(tmp_path / "run", timeout=30)
+    result, metadata = worker.run("planner", {"note": "failover"}, DummyReply, isolated=True)
+    assert result == DummyReply(answer="recovered", score=77)
+    assert metadata["model_actual"] == "claude-sonnet-5-5-medium"
+    called = calls_log.read_text(encoding="utf-8").splitlines()
+    assert called == ["gemini-4-neon-medium", "gemini-4-hydrogen-medium", "claude-sonnet-5-5-medium"]
+    assert "gemini-4-flash" not in called
+    health = json.loads(health_file.read_text(encoding="utf-8"))
+    assert "gemini_bucket" in health.get("buckets", {})

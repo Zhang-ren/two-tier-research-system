@@ -11,6 +11,9 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import threading
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -43,9 +46,16 @@ def load_system_config(workspace: Path | None = None, *, config_path: Path | Non
 
 def save_system_config(cfg: dict[str, Any], path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 def is_backend_mode_confirmed(cfg: dict[str, Any]) -> bool:

@@ -13,7 +13,8 @@ import uuid
 from pathlib import Path
 
 import psutil
-from pydantic import BaseModel
+from filelock import FileLock
+from pydantic import BaseModel, ValidationError
 
 from .storage import atomic, canonical, digest
 
@@ -95,7 +96,7 @@ def _parse_codex_jsonl(raw: str) -> tuple[str | None, dict]:
 
 
 def _load_dsh_env_file() -> dict[str, str]:
-    env_path = Path(os.environ.get("LOOP_DSH_ENV_FILE", str(Path.home() / ".dsh" / ".env")))
+    env_path = Path(os.environ.get("LOOP_DSH_ENV_FILE", str(Path.home() / ".dsh" / ".env"))).expanduser()
     loaded: dict[str, str] = {}
     if not env_path.is_file():
         return loaded
@@ -430,39 +431,40 @@ class AgyWorker:
         if not health_file or not model:
             return
         p = Path(health_file)
-        try:
-            data = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {"buckets": {}, "events": []}
-        except Exception:
-            data = {"buckets": {}, "events": []}
-        now = time.time()
-        bucket = self._provider_bucket(model)
-        if cooldown_s is not None:
-            data.setdefault("buckets", {})[bucket] = {
-                "cooldown_until": now + cooldown_s,
-                "cooldown_seconds": cooldown_s,
-                "triggered_by_model": model,
-                "reason": reason[:240],
-                "updated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
-            }
-            data.setdefault("events", []).append({
-                "ts": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
-                "type": "tier1_bucket_cooldown",
-                "bucket": bucket,
-                "model": model,
-                "cooldown_seconds": cooldown_s,
-                "reason": reason[:180],
-            })
-        elif requested and requested != model:
-            data.setdefault("events", []).append({
-                "ts": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
-                "type": "tier1_auto_failover",
-                "requested_model": requested,
-                "actual_model": model,
-                "reason": reason[:180],
-            })
-        data["events"] = data.get("events", [])[-50:]
         p.parent.mkdir(parents=True, exist_ok=True)
-        atomic(p, canonical(data))
+        with FileLock(str(p.parent / f".{p.name}.lock")):
+            try:
+                data = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {"buckets": {}, "events": []}
+            except Exception:
+                data = {"buckets": {}, "events": []}
+            now = time.time()
+            bucket = self._provider_bucket(model)
+            if cooldown_s is not None:
+                data.setdefault("buckets", {})[bucket] = {
+                    "cooldown_until": now + cooldown_s,
+                    "cooldown_seconds": cooldown_s,
+                    "triggered_by_model": model,
+                    "reason": reason[:240],
+                    "updated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
+                }
+                data.setdefault("events", []).append({
+                    "ts": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
+                    "type": "tier1_bucket_cooldown",
+                    "bucket": bucket,
+                    "model": model,
+                    "cooldown_seconds": cooldown_s,
+                    "reason": reason[:180],
+                })
+            elif requested and requested != model:
+                data.setdefault("events", []).append({
+                    "ts": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
+                    "type": "tier1_auto_failover",
+                    "requested_model": requested,
+                    "actual_model": model,
+                    "reason": reason[:180],
+                })
+            data["events"] = data.get("events", [])[-50:]
+            atomic(p, canonical(data))
 
     def run(self, role: str, payload: dict, response: type[BaseModel], *, isolated=True,
             cancel_check=None) -> tuple[BaseModel, dict]:
@@ -734,8 +736,20 @@ class AgyWorker:
         raw_output = ""
         final_message = None
         parsed_meta: dict = {}
+        validated_result: BaseModel | None = None
+        last_validation_error: str | None = None
+        newly_cooled_buckets: set[str] = set()
 
         for idx, cand_model in enumerate(candidates):
+            cand_bucket = self._provider_bucket(cand_model)
+            if cand_bucket in newly_cooled_buckets:
+                failover_history.append({
+                    "model": cand_model,
+                    "exit_code": None,
+                    "reason": f"skipped_cooled_bucket:{cand_bucket}",
+                    "failover_triggered": True,
+                })
+                continue
             actual_model = cand_model
             command = self._build_command(binary, schema_path, prompt, isolated=isolated, model_override=cand_model)
             attempt_started = time.time()
@@ -781,9 +795,23 @@ class AgyWorker:
             if reason == "cancelled":
                 break
             if not reason and process.returncode == 0 and final_message is not None:
-                if primary_requested and cand_model and cand_model != primary_requested:
-                    self._record_bucket_event(cand_model, requested=primary_requested, reason="auto_failover_success")
-                break
+                try:
+                    validated_result = response.model_validate_json(final_message)
+                    last_validation_error = None
+                    if primary_requested and cand_model and cand_model != primary_requested:
+                        self._record_bucket_event(cand_model, requested=primary_requested, reason="auto_failover_success")
+                    break
+                except (ValidationError, ValueError) as exc:
+                    last_validation_error = f"invalid_structured_output: {str(exc)[:240]}"
+                    failover_history.append({
+                        "model": cand_model,
+                        "exit_code": process.returncode,
+                        "reason": last_validation_error,
+                        "failover_triggered": idx + 1 < len(candidates),
+                    })
+                    if idx + 1 < len(candidates):
+                        continue
+                    break
             combined = stderr_text + "\n" + raw_output
             low_comb = combined.lower()
             is_non_bucket_failover = (
@@ -804,12 +832,13 @@ class AgyWorker:
                 if not is_non_bucket_failover:
                     cd = self._parse_reset_seconds(combined)
                     self._record_bucket_event(cand_model, cooldown_s=cd, reason=combined.strip()[-200:])
+                    newly_cooled_buckets.add(cand_bucket)
                 continue
             break
 
         finished = time.time()
         metadata = {"call_id": call_id, "role": role, "started": started, "finished": finished,
-                    "exit_code": process.returncode if process is not None else -1, "reason": reason,
+                    "exit_code": process.returncode if process is not None else -1, "reason": reason or last_validation_error,
                     "directory": str(directory),
                     "usage": parsed_meta.get("usage"), "thread_id": parsed_meta.get("thread_id"),
                     "model_requested": primary_requested,
@@ -820,12 +849,12 @@ class AgyWorker:
                     "host_tool_bridge_inherited": False,
                     "input_sha256": digest((directory / "input.json").read_bytes())}
         atomic(directory / "metadata.json", canonical(metadata))
-        if reason or process is None or process.returncode != 0 or final_message is None:
+        if reason or process is None or process.returncode != 0 or final_message is None or validated_result is None:
             error_type = WorkerCancelled if reason == "cancelled" else WorkerFailure
-            raise error_type(f"{call_id}: {reason or 'failed'}; inspect {directory / 'stderr.log'}")
-        result = response.model_validate_json(final_message)
-        atomic(directory / "result.json", canonical(result.model_dump()))
-        return result, metadata
+            detail = reason or last_validation_error or "failed"
+            raise error_type(f"{call_id}: {detail}; inspect {directory / 'stderr.log'}")
+        atomic(directory / "result.json", canonical(validated_result.model_dump()))
+        return validated_result, metadata
 
 
 # Backward-compatible aliases

@@ -12,7 +12,10 @@ from __future__ import annotations
 
 import html
 import json
+import os
+import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -33,6 +36,22 @@ def render_review_board(workspace: Path) -> Path:
     hardware = _load_json(workspace / "hardware_profile.json", {})
     model_health = _load_json(workspace / "model_health.json", {})
     live_literature = _load_json(workspace / "live_literature.json", {})
+    escalations_by_paradigm: dict[str, dict[str, Any]] = {}
+    runs_dir = workspace / "runs"
+    if runs_dir.is_dir():
+        for esc_path in sorted(runs_dir.glob("*/escalations.json")):
+            pid = esc_path.parent.name
+            esc_data = _load_json(esc_path, {})
+            if esc_data.get("escalations") or esc_data.get("quarantined_targets"):
+                escalations_by_paradigm[pid] = esc_data
+    for h in history:
+        pid = h.get("paradigm_id")
+        if pid and pid not in escalations_by_paradigm and (h.get("escalations") or h.get("quarantined_targets")):
+            escalations_by_paradigm[pid] = {
+                "quarantined_targets": h.get("quarantined_targets", []),
+                "unrecoverable_tech_failures": h.get("unrecoverable_tech_failures", 0),
+                "escalations": h.get("escalations", []),
+            }
     goal_file = proposal.get("goal_file")
     goal = _load_json(Path(goal_file), {}) if goal_file and Path(goal_file).is_file() else {}
     try:
@@ -60,6 +79,7 @@ def render_review_board(workspace: Path) -> Path:
         "agy_protected_roles": list(_AGY_PROTECTED),
         "model_health": model_health,
         "live_literature": live_literature,
+        "escalations_by_paradigm": escalations_by_paradigm,
         "proposal": proposal,
         "feedback": feedback,
         "approval": approval,
@@ -499,7 +519,7 @@ function showToast(msg, ok = true) {{
 }}
 
 function esc(s) {{
-  return String(s ?? "").replace(/[&<>"]/g, c => ({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}}[c]));
+  return String(s ?? "").replace(/[&<>"']/g, c => ({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}}[c]));
 }}
 
 function initState() {{
@@ -523,8 +543,8 @@ function defaultStagesFor(p) {{
   if (p.execution_stages && p.execution_stages.length > 0) return p.execution_stages;
   return [
     {{ stage_name: "数据/特征预处理", resource_type: "cpu", estimated_minutes: 6, can_overlap_with_other_paradigms: true, detail: "CPU 多线程预处理与缓存" }},
-    {{ stage_name: "9折 LOSO V3 搜索", resource_type: "gpu", estimated_minutes: 18, can_overlap_with_other_paradigms: true, detail: "单卡 GPU 自主迭代" }},
-    {{ stage_name: "冻结裁判审计", resource_type: "cpu", estimated_minutes: 1.5, can_overlap_with_other_paradigms: true, detail: "SHA256 与 138 预算守恒核验" }}
+    {{ stage_name: "主实验训练与 V3 自主搜索", resource_type: "gpu", estimated_minutes: 18, can_overlap_with_other_paradigms: true, detail: "单卡 GPU 自主迭代" }},
+    {{ stage_name: "冻结评估协议审计", resource_type: "cpu", estimated_minutes: 1.5, can_overlap_with_other_paradigms: true, detail: "评估协议完整性与实验预算核验" }}
   ];
 }}
 
@@ -599,7 +619,7 @@ function renderHardwareAndGantt() {{
 
   document.getElementById("hw-strategy").innerHTML = `
     <h4>硬件资源最优调度策略</h4>
-    <div>${{esc((DATA.proposal && DATA.proposal.hardware_scheduling_strategy) || "CPU 线程负责光流/应变离线特征提取与冻结裁判评估，双卡 GTX 1080 Ti 通过 CUDA_VISIBLE_DEVICES=0/1 并行运行不同实验方向。")}}</div>
+    <div>${{esc((DATA.proposal && DATA.proposal.hardware_scheduling_strategy) || "CPU 线程负责离线预处理与评估协议审计，多张 GPU 通过 CUDA_VISIBLE_DEVICES 独立隔离并并行运行不同实验方向。")}}</div>
   `;
 
   const chains = DATA.model_chains || {{}};
@@ -753,10 +773,33 @@ function renderAll() {{
     `;
   }}
 
-  // History
+  // History & Technical Escalation Alerts
   const hist = DATA.history || [];
+  const escMap = DATA.escalations_by_paradigm || {{}};
+  const escEntries = Object.entries(escMap);
+  const escCardHtml = escEntries.length === 0 ? "" : `
+    <div style="margin-top:14px;padding:14px 16px;border-radius:10px;border:1px solid #f59e0b;background:rgba(245,158,11,0.10);">
+      <h4 style="margin:0 0 8px 0;color:#fcd34d;">⚠️ 技术告警与隔离支路（未扣科学预算）</h4>
+      ${{escEntries.map(([pid, info]) => {{
+        const qTargets = (info.quarantined_targets || []).map(t => `<code>${{esc(t)}}</code>`).join(", ") || "无";
+        const items = (info.escalations || []).map(e => `
+          <li style="margin-bottom:6px;">
+            <strong>[${{esc(e.category || "tech")}}]</strong>
+            task=<code>${{esc(e.task_id || "-")}}</code> · target=<code>${{esc(e.machine_target || "-")}}</code>
+            (重试=${{e.resource_retries ?? 0}}, AI自愈=${{e.runtime_repairs ?? 0}}${{e.system_wide ? ", 系统级熔断" : ""}})
+            <div>${{esc(e.reason || "")}} ${{e.error ? `<span class="muted">(${{esc(e.error)}})</span>` : ""}}</div>
+            ${{e.suggested_human_action ? `<div style="color:#fde68a;font-size:12px;">💡 建议人工动作：${{esc(e.suggested_human_action)}}</div>` : ""}}
+          </li>
+        `).join("");
+        return `<div style="margin-bottom:10px;">
+          <div><strong>范式：${{esc(pid)}}</strong> · 隔离目标（未科学证伪）：${{qTargets}} · 累计未恢复技术故障：${{info.unrecoverable_tech_failures ?? (info.escalations || []).length}}</div>
+          ${{items ? `<ul class="compact" style="margin-top:4px;">${{items}}</ul>` : ""}}
+        </div>`;
+      }}).join("")}}
+    </div>
+  `;
   if (hist.length === 0) {{
-    document.getElementById("history-wrap").innerHTML = `<div class="muted">尚无已执行的历史范式记录。</div>`;
+    document.getElementById("history-wrap").innerHTML = `<div class="muted">尚无已执行的历史范式记录。</div>${{escCardHtml}}`;
   }} else {{
     const rows = hist.map(h => {{
       const m = h.best_metrics || {{}};
@@ -768,7 +811,7 @@ function renderAll() {{
         <td>${{esc(h.verdict)}} <span class="muted">(${{esc(h.stop_reason || h.phase)}})</span></td>
         <td><strong>${{esc(primaryName)}}=${{primaryVal.toFixed(5)}}</strong></td>
         <td>${{esc(metricSummary)}}</td>
-        <td>nodes=${{h.graph_nodes ?? "-"}} / batches=${{h.completed_batches ?? "-"}}</td>
+        <td>nodes=${{h.graph_nodes ?? "-"}} / batches=${{h.completed_batches ?? "-"}}${{(h.quarantined_targets && h.quarantined_targets.length) ? ` · <span style="color:#fcd34d;">⚠️隔离:${{h.quarantined_targets.length}}</span>` : ""}}</td>
       </tr>`;
     }}).join("");
     document.getElementById("history-wrap").innerHTML = `
@@ -776,6 +819,7 @@ function renderAll() {{
         <thead><tr><th>范式 ID</th><th>状态 / 结论</th><th>主指标最优值</th><th>实测指标摘要</th><th>搜索规模</th></tr></thead>
         <tbody>${{rows}}</tbody>
       </table>
+      ${{escCardHtml}}
     `;
   }}
 
@@ -834,12 +878,14 @@ function renderAll() {{
     `;
   }}).join("");
 
-  // Goal & Questions
+  // Goal & Questions (compatible with both generic goal_template.json and legacy goal fields)
   const g = DATA.goal || {{}};
-  const constraints = (g.strict_scientific_constraints || []).map(x => `<li>${{esc(x)}}</li>`).join("");
+  const goalText = g.research_objective || g.high_level_goal || g.project_title || "未提供 goal.json";
+  const rawConstraints = g.hard_constraints || g.strict_scientific_constraints || [];
+  const constraints = rawConstraints.map(x => `<li>${{esc(x)}}</li>`).join("");
   document.getElementById("goal-block").innerHTML = `
     <div class="grid-2">
-      <div class="info-box"><h4>核心目标</h4><div>${{esc(g.high_level_goal || "未提供 goal.json")}}</div></div>
+      <div class="info-box"><h4>核心目标</h4><div>${{esc(goalText)}}</div></div>
       <div class="info-box"><h4>严格科研约束</h4><ul class="compact">${{constraints || "<li>无</li>"}}</ul></div>
     </div>
   `;
@@ -976,7 +1022,9 @@ renderAll();
 """
     out_path = workspace / "review_board.html"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(html_doc, encoding="utf-8")
+    tmp_html = out_path.parent / f".{out_path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+    tmp_html.write_text(html_doc, encoding="utf-8")
+    tmp_html.replace(out_path)
     return out_path
 
 
@@ -1018,7 +1066,7 @@ def serve_review_board(workspace: Path, host: str = "127.0.0.1", port: int = 876
                 raw = self.rfile.read(length).decode("utf-8")
                 data = json.loads(raw)
                 fb_path = workspace / "review_feedback.json"
-                tmp = fb_path.with_suffix(".json.tmp")
+                tmp = fb_path.parent / f".{fb_path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
                 tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
                 tmp.replace(fb_path)
                 render_review_board(workspace)

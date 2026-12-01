@@ -11,10 +11,12 @@ import json
 import os
 import re
 import sys
+import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlparse
 
 
@@ -29,7 +31,7 @@ _STOPWORDS = {
 
 def _atomic_json(path: Path, data: dict | list) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     tmp.replace(path)
 
@@ -107,6 +109,17 @@ def _import_literature_radar():
         return LiteratureRadar, Evidence
 
 
+def needs_llm_query_translation(goal: dict[str, Any], derived_queries: list[str]) -> bool:
+    """Return True if `goal` has no explicit `literature_queries` and regex extraction yielded weak/no English terms."""
+    explicit = goal.get("literature_queries")
+    if isinstance(explicit, list) and any(str(q).strip() for q in explicit):
+        return False
+    if not derived_queries:
+        return True
+    eng_tokens = [w for q in derived_queries for w in re.findall(r"[A-Za-z]{3,}", q) if w.casefold() not in _STOPWORDS]
+    return len(eng_tokens) < 3
+
+
 def collect_live_literature(
     goal: dict[str, Any],
     workspace: Path,
@@ -114,9 +127,18 @@ def collect_live_literature(
     offline: bool = False,
     max_papers: int = 8,
     timeout_seconds: int = 45,
+    query_planner_fn: Callable[[dict[str, Any]], list[str]] | None = None,
 ) -> dict[str, Any]:
     """Run bounded live OpenAlex + EvoSkills paper retrieval with graceful offline degradation."""
     queries = derive_literature_queries(goal, max_queries=3)
+    if not offline and os.environ.get("META_SURVEY_OFFLINE") != "1" and query_planner_fn is not None:
+        if needs_llm_query_translation(goal, queries):
+            try:
+                planned = [str(q).strip() for q in (query_planner_fn(goal) or []) if str(q).strip()]
+                if planned:
+                    queries = planned[:3]
+            except Exception:
+                pass
     out_path = workspace / "live_literature.json"
     base_result: dict[str, Any] = {
         "provider": "OpenAlex/pyalex + EvoSkills/fetch_paper",

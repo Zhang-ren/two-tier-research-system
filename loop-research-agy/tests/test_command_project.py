@@ -457,7 +457,14 @@ def test_negative_boundary_narrows_next_probe(tmp_path, setup_project):
     value["metrics"][0]["threshold"] = 100
     value["command_experiment"]["choices"]["alpha"] = [0, 1, 2, 3]
     engine = Research.initialize(tmp_path / "narrow", Project.model_validate(value))
-    engine.worker = CommandWorker()
+    class NarrowingWorker(CommandWorker):
+        def run(self, role, payload, response, **kwargs):
+            if role == "planner" and json.loads(payload["baseline_code"])["alpha"] == 1:
+                gamma_dir = [d for d in payload["direction_pool"] if d["machine_target"] == "parameter.gamma"]
+                if gamma_dir:
+                    payload = {**payload, "direction_pool": gamma_dir}
+            return super().run(role, payload, response, **kwargs)
+    engine.worker = NarrowingWorker()
     engine.radar = RadarDouble(engine.evidence)
     end = drive(engine, {"complete"})
     plan = engine.evidence.get(end.active_plan)

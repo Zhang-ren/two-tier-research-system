@@ -133,6 +133,9 @@ class Project(StrictModel):
     independent_review: bool = False
     review_model: str | None = None
     followup_experiments: bool = False
+    runtime_self_repair_attempts: int = Field(default=2, ge=0, le=5)
+    resource_retry_attempts: int = Field(default=1, ge=0, le=5)
+    max_unrecoverable_tech_failures: int = Field(default=4, ge=1, le=20)
 
     @model_serializer(mode="wrap")
     def serialize_project(self, handler):
@@ -312,7 +315,7 @@ class Task(StrictModel):
     batch: int
     hypothesis: Hypothesis
     status: Literal["reserved", "coding", "submitted", "succeeded", "code_failed", "infra_failed",
-                    "unclassified_failed", "contract_rejected", "cancelled"] = "reserved"
+                    "unclassified_failed", "contract_rejected", "cancelled", "quarantined"] = "reserved"
     code_artifact: str | None = None
     code_commit: str | None = None
     receipt: str | None = None
@@ -320,6 +323,11 @@ class Task(StrictModel):
     metrics: dict[str, float] = Field(default_factory=dict)
     attempts: int = 0
     worker_failures: int = Field(default=0, ge=0)
+    runtime_repairs: int = Field(default=0, ge=0)
+    resource_retries: int = Field(default=0, ge=0)
+    failure_category: str | None = None
+    non_scientific_failure: bool = False
+    runtime_repair_feedback: dict | None = None
     counted: bool = False
     error: str | None = None
     mode: Literal["candidate", "probe", "combination"] = "candidate"
@@ -368,6 +376,9 @@ class State(StrictModel):
     offline_accepted: bool = False
     stagnant_batches: int = 0
     refuted_keys: list[str] = Field(default_factory=list)
+    quarantined_targets: list[str] = Field(default_factory=list)
+    escalations: list[dict] = Field(default_factory=list)
+    unrecoverable_tech_failures: int = Field(default=0, ge=0)
     # Lease + epoch prevent a late worker from committing after stop/recovery.
     lease: str | None = None
     lease_until: float = 0

@@ -309,6 +309,16 @@ class Memory:
                 return {"id": key, "kind": kind, "parents": source["parents"],
                         "content": {"code_excerpt": code[:3000], "sha256": digest(code.encode()),
                                     "excerpt_truncated": len(code) > 3000}}
+        if kind == "batch_analysis":
+            analysis = source["content"].get("analysis")
+            if isinstance(analysis, dict):
+                summary_fields = ("summary", "explanation", "limitations", "metric_tradeoffs", "evidence_ids")
+                content = {
+                    field: (val[:6000] if isinstance(val, str) else val)
+                    for field in summary_fields
+                    if (val := analysis.get(field)) is not None
+                }
+                return {"id": key, "kind": kind, "parents": source["parents"], "content": content}
         fields = {
             "confirmed_business_knowledge": ("text",),
             "paper_source": ("title", "url", "access", "retracted", "abstract", "body_excerpt"),

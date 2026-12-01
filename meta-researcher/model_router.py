@@ -21,11 +21,21 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
+import uuid
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Callable
 
+try:
+    from filelock import FileLock
+except ImportError:  # pragma: no cover
+    FileLock = None
+
 from config_loader import load_system_config
+
+_HEALTH_THREAD_LOCK = threading.Lock()
 
 _DEFAULT_CFG = load_system_config()
 
@@ -105,55 +115,62 @@ class ModelHealthStore:
                 pass
         return {"buckets": {}, "events": []}
 
+    def _lock(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        return FileLock(str(self.path) + ".lock") if FileLock is not None else nullcontext()
+
     def _save(self, data: dict) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        tmp = self.path.parent / f".{self.path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         tmp.replace(self.path)
 
     def is_bucket_cooling(self, model: str, now: float | None = None) -> tuple[bool, float]:
         now = time.time() if now is None else now
         bucket = provider_bucket(model)
-        data = self._load()
+        with _HEALTH_THREAD_LOCK, self._lock():
+            data = self._load()
         until = float(data.get("buckets", {}).get(bucket, {}).get("cooldown_until", 0.0))
         return (until > now), max(0.0, until - now)
 
     def mark_bucket_cooldown(self, model: str, reason: str, cooldown_seconds: int, now: float | None = None) -> None:
         now = time.time() if now is None else now
         bucket = provider_bucket(model)
-        data = self._load()
-        data.setdefault("buckets", {})[bucket] = {
-            "cooldown_until": now + cooldown_seconds,
-            "cooldown_seconds": cooldown_seconds,
-            "triggered_by_model": model,
-            "reason": reason[:300],
-            "updated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
-        }
-        events = data.setdefault("events", [])
-        events.append({
-            "ts": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
-            "type": "bucket_cooldown",
-            "bucket": bucket,
-            "model": model,
-            "cooldown_seconds": cooldown_seconds,
-            "reason": reason[:200],
-        })
-        data["events"] = events[-50:]
-        self._save(data)
+        with _HEALTH_THREAD_LOCK, self._lock():
+            data = self._load()
+            data.setdefault("buckets", {})[bucket] = {
+                "cooldown_until": now + cooldown_seconds,
+                "cooldown_seconds": cooldown_seconds,
+                "triggered_by_model": model,
+                "reason": reason[:300],
+                "updated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
+            }
+            events = data.setdefault("events", [])
+            events.append({
+                "ts": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
+                "type": "bucket_cooldown",
+                "bucket": bucket,
+                "model": model,
+                "cooldown_seconds": cooldown_seconds,
+                "reason": reason[:200],
+            })
+            data["events"] = events[-50:]
+            self._save(data)
 
     def record_switch(self, stage: str, requested: str, actual: str, reason: str) -> None:
-        data = self._load()
-        events = data.setdefault("events", [])
-        events.append({
-            "ts": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
-            "type": "model_selected",
-            "stage": stage,
-            "requested_model": requested,
-            "actual_model": actual,
-            "reason": reason[:200],
-        })
-        data["events"] = events[-50:]
-        self._save(data)
+        with _HEALTH_THREAD_LOCK, self._lock():
+            data = self._load()
+            events = data.setdefault("events", [])
+            events.append({
+                "ts": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+                "type": "model_selected",
+                "stage": stage,
+                "requested_model": requested,
+                "actual_model": actual,
+                "reason": reason[:200],
+            })
+            data["events"] = events[-50:]
+            self._save(data)
 
 
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
@@ -215,12 +232,26 @@ def run_agy_with_failover(
     # Order: non-cooling models first; if every bucket is cooling, still try the chain in order as last resort.
     active_models = [m for m in models if not store.is_bucket_cooling(m)[0]]
     ordered = active_models if active_models else models
+    newly_cooled_buckets: set[str] = set()
+    last_model = ordered[0]
 
     for model in ordered:
+        bucket = provider_bucket(model)
+        if bucket in newly_cooled_buckets:
+            attempts.append({"model": model, "returncode": -1, "latency_s": 0.0, "status": "skipped_cooled_bucket"})
+            continue
+        last_model = model
         cmd = build_cmd(model)
         t0 = time.time()
-        proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout + 30, check=False)
-        dt = round(time.time() - t0, 2)
+        try:
+            proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout + 30, check=False)
+        except subprocess.TimeoutExpired as exc:
+            dt = round(time.time() - t0, 2)
+            out_s = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            err_s = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            proc = subprocess.CompletedProcess(cmd, 124, stdout=out_s, stderr=f"print_timeout: subprocess TimeoutExpired after {dt}s\n{err_s}")
+        else:
+            dt = round(time.time() - t0, 2)
         last_proc = proc
         # Clean up ONLY this finished stateless `agy --print` UUID after process exit so `/resume` stays clean.
         cid = extract_agy_conversation_id(proc.stdout or "")
@@ -245,17 +276,17 @@ def run_agy_with_failover(
         if failover:
             cd = parse_reset_seconds(combined_err)
             store.mark_bucket_cooldown(model, combined_err.strip()[-240:], cd)
+            newly_cooled_buckets.add(bucket)
             print(
                 f"[model_router] stage={stage} model={model} hit quota/capacity error -> "
-                f"cooling {provider_bucket(model)} for {cd}s and failing over...",
+                f"cooling {bucket} for {cd}s and skipping remaining {bucket} models...",
                 flush=True,
             )
-            # Skip any remaining models in the same cooled bucket
             continue
         if timed_out:
             print(
                 f"[model_router] stage={stage} model={model} hit print/deadline timeout ({dt}s) -> "
-                f"failing over without cooling {provider_bucket(model)}...",
+                f"failing over without cooling {bucket}...",
                 flush=True,
             )
             continue
@@ -263,4 +294,4 @@ def run_agy_with_failover(
         break
 
     assert last_proc is not None
-    return last_proc, ordered[-1], attempts
+    return last_proc, last_model, attempts
