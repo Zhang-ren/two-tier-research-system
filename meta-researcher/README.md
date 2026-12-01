@@ -29,7 +29,9 @@ META=meta-researcher/meta_research.py
 # 查看当前统一配置
 $PY $META show-config
 
-# Stage A：实网 OpenAlex 文献调研 + 硬件探测 + 动态甘特图 HTML 评审板（只读，不跑实验；离线环境可加 --offline）
+# Stage A：实网 OpenAlex（遇 429 自动回退免费 arXiv）文献调研 + 硬件探测 + 动态甘特图 HTML 评审板
+# 可选：校园网/共享 IP 建议在 https://openalex.org 免费注册拿 Key（无需绑卡，每天送 100,000 credits）
+# export OPENALEX_API_KEY="your_free_key"
 $PY $META survey my_goal.json ./workspace_my_study
 
 # Stage B：本地起服务打开交互式评审板 / 多轮修订

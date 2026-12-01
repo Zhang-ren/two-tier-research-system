@@ -29,7 +29,8 @@ Stage E (audit)         ──▶ 可选冻结裁判校验 + 评测协议/零泄
 - **`pure_codex`（纯 Codex 执行模式）**：全部 Tier-1 执行角色优先走本地 `codex` CLI，失败自动回退 `agy`。
 
 ### 3. Tier-2 战略层 (`meta-researcher/`)
-- **实网文献调研与防幻觉溯源 (`live_literature.py`)**：Stage A `survey` 自动复用 Tier-1 `LiteratureRadar`（OpenAlex + `EvoSkills/fetch_paper.py`）实时拉取非撤稿真实论文（支持自定义 `literature_queries`、硬超时控制与 `--offline` 优雅降级）；代码级核对每篇论文是否命中真实检索池，命中才在 `review_board.html` 渲染**可点击原论文链接、真实引用数与 `✅ 实网已验证` 徽章**，未命中诚实标为 `🧠 模型先验` 并清除未验证链接。
+- **实网文献调研与防幻觉溯源 (`live_literature.py`)**：Stage A `survey` 自动复用 Tier-1 `LiteratureRadar`（OpenAlex + **免费 arXiv Atom 自动兜底** + `EvoSkills/fetch_paper.py`）实时拉取非撤稿真实论文（支持自定义 `literature_queries`、硬超时控制与 `--offline` 优雅降级）；代码级核对每篇论文是否命中真实检索池，命中才在 `review_board.html` 渲染**可点击原论文链接、真实引用数与 `✅ 实网已验证` 徽章**，未命中诚实标为 `🧠 模型先验` 并清除未验证链接。
+  - **OpenAlex 免费额度说明（无需付费续费）**：OpenAlex 对匿名共享 IP（如校园网 NAT/代理节点）仅提供每日约 100 credits 限额，遇 429 限流时系统会**自动无缝切到免 Key 免费 arXiv 公开 API 兜底**；如需稳定高速使用 OpenAlex，可在 [openalex.org](https://openalex.org) 免费注册账号（无需绑卡，每日自动赠送 `$1.00 ≈ 100,000` 免费 credits）并在 `Settings → API key` 复制后配置 `export OPENALEX_API_KEY="你的免费Key"` 即可。
 - **交互式评审板 (`review_board.py`)**：单文件零 CDN 依赖 `review_board.html`，内置本机硬件画像、执行后端四模式一键切换与锁定状态、**CPU / GPU 多泳道实时动态甘特图**、可点击溯源文献对比表、通用指标历史表与本地保存服务（`serve-board`）。
 - **硬审批门 (`meta_research.py`)**：未签字生成 `approved_plan.json` 前强行拦截 `build` / `execute` / `auto`。
 - **跨额度桶模型容灾 (`model_router.py`)**：按供应商额度桶整体冷却，触顶一步直切跨族备选模型，且本地超时不污染额度桶。

@@ -159,3 +159,41 @@ def test_arxiv_pdf_falls_back_to_verified_abstract_page_without_indexed_abstract
     assert paper['landing_page_sha256'] and paper['body_evidence'] is None
     assert radar._read(record, search) == first
     assert hits == ['https://arxiv.org/abs/2202.07925']
+
+
+def test_tool_environment_passes_openalex_key_but_strips_llm_secrets(monkeypatch):
+    from loop_research.literature import tool_environment
+    monkeypatch.setenv('OPENALEX_API_KEY', 'oa-free-key-123')
+    monkeypatch.setenv('OPENALEX_EMAIL', 'researcher@example.edu')
+    monkeypatch.setenv('OPENAI_API_KEY', 'sk-secret-openai')
+    monkeypatch.setenv('DEEPSEEK_API_KEY', 'sk-secret-deepseek')
+    monkeypatch.setenv('CODEX_SESSION_TOKEN', 'codex-secret')
+    env = tool_environment()
+    assert env.get('OPENALEX_API_KEY') == 'oa-free-key-123'
+    assert env.get('OPENALEX_EMAIL') == 'researcher@example.edu'
+    assert 'OPENAI_API_KEY' not in env
+    assert 'DEEPSEEK_API_KEY' not in env
+    assert 'CODEX_SESSION_TOKEN' not in env
+
+
+def test_arxiv_atom_fallback_parser_normalizes_records():
+    from loop_research.literature_backend import _parse_arxiv_atom
+    sample_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">
+      <entry>
+        <id>http://arxiv.org/abs/2307.16895v2</id>
+        <published>2023-07-31T17:00:00Z</published>
+        <title>Conformal PID Control for Time Series Prediction</title>
+        <summary>Distribution-free uncertainty quantification for time series.</summary>
+        <author><name>Anastasios Angelopoulos</name></author>
+        <link title="pdf" href="http://arxiv.org/pdf/2307.16895v2" rel="related" type="application/pdf"/>
+      </entry>
+    </feed>"""
+    records = _parse_arxiv_atom(sample_xml)
+    assert len(records) == 1
+    rec = records[0]
+    assert rec['title'] == 'Conformal PID Control for Time Series Prediction'
+    assert rec['publication_year'] == 2023
+    assert rec['best_oa_location']['pdf_url'] == 'https://arxiv.org/pdf/2307.16895v2'
+    assert rec['doi'] == 'https://doi.org/10.48550/arXiv.2307.16895'
+    assert rec['is_retracted'] is False

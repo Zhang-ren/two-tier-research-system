@@ -49,10 +49,24 @@ def abstract_locations(urls):
             yield "https://arxiv.org/abs/" + parsed.path.removeprefix("/pdf/").removesuffix(".pdf")
 
 
+_ALLOWED_LITERATURE_ENV_KEYS = frozenset({
+    "OPENALEX_API_KEY",
+    "OPENALEX_EMAIL",
+    "S2_API_KEY",
+    "UNPAYWALL_EMAIL",
+    "LOOP_LITERATURE_FORCE_ARXIV",
+})
+
+
 def tool_environment() -> dict:
-    # Public discovery tools do not receive the user's model/service credentials.
-    return {k: v for k, v in os.environ.items()
-            if not k.endswith(("_API_KEY", "_SECRET", "_TOKEN")) and not k.startswith("CODEX_")}
+    # Public discovery tools NEVER receive the user's LLM/service credentials,
+    # while explicitly allowing optional academic index credentials (e.g., free OPENALEX_API_KEY).
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if k in _ALLOWED_LITERATURE_ENV_KEYS
+        or (not k.endswith(("_API_KEY", "_SECRET", "_TOKEN")) and not k.startswith("CODEX_"))
+    }
 
 
 class LiteratureRadar:
@@ -80,9 +94,14 @@ class LiteratureRadar:
             atomic(self.root / "logs" / f"{key}.stderr", process.stderr)
             result["exit_code"] = process.returncode
             if process.returncode:
-                result["errors"].append("OpenAlex client failed; inspect saved stderr")
+                result["errors"].append("OpenAlex/arXiv literature client failed; inspect saved stderr")
             else:
-                result["records"] = json.loads(process.stdout)["records"]
+                parsed = json.loads(process.stdout)
+                result["records"] = parsed["records"]
+                if parsed.get("provider"):
+                    result["provider"] = parsed["provider"]
+                if parsed.get("openalex_fallback_reason"):
+                    result["openalex_fallback_reason"] = parsed["openalex_fallback_reason"]
         except (subprocess.TimeoutExpired, ValueError, KeyError) as exc:
             result["errors"].append(type(exc).__name__)
         artifact = self.evidence.put("paper_search", result)
