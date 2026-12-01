@@ -264,6 +264,26 @@ def _extract_json_text(raw: str) -> str:
     return text
 
 
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
+
+
+def _cleanup_agy_conversation(agy_bin: str, conversation_id: str | None) -> bool:
+    """Delete ONLY the exact finished `agy --print` worker UUID after exit so `/resume` stays clean."""
+    if os.environ.get("LOOP_KEEP_AGY_CONVERSATIONS") == "1":
+        return False
+    cid = (conversation_id or "").strip()
+    if not agy_bin or not _UUID_RE.match(cid):
+        return False
+    try:
+        proc = subprocess.run(
+            [agy_bin, "conversations", "clean", "--yes", cid],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
 def _parse_agy_output(raw_output: str) -> tuple[str | None, dict]:
     """Parse `agy --print --output-format json` (or NDJSON fallback) output."""
     text = raw_output.strip()
@@ -756,6 +776,8 @@ class AgyWorker:
             raw_output = (directory / "output.json").read_text(encoding="utf-8", errors="replace")
             stderr_text = (directory / "stderr.log").read_text(encoding="utf-8", errors="replace")
             final_message, parsed_meta = _parse_agy_output(raw_output)
+            # Subprocess has completely exited and `output.json` is persisted on disk; clean up ONLY this worker's UUID.
+            _cleanup_agy_conversation(binary, parsed_meta.get("thread_id"))
             if reason == "cancelled":
                 break
             if not reason and process.returncode == 0 and final_message is not None:

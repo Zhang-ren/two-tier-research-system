@@ -284,6 +284,13 @@ def test_workflow_with_gantt_and_sop() -> None:
         assert "模型先验" in board2_html
         assert "https://fake-link.example/paper" not in board2_html
 
+        # 8. Exact-UUID post-exit agy conversation cleanup guard
+        sample_uuid = "abcdef12-3456-4789-9abc-def012345678"
+        assert mrot.extract_agy_conversation_id(json.dumps({"conversation_id": sample_uuid, "status": "SUCCESS"})) == sample_uuid
+        assert mrot.extract_agy_conversation_id(json.dumps({"conversation_id": "not-a-uuid"})) is None
+        assert mrot.cleanup_agy_conversation("agy", "--older-than 1d") is False
+        assert mrot.cleanup_agy_conversation("agy", "") is False
+
         print("ALL_UPGRADED_WORKFLOW_TESTS_PASSED")
 
 

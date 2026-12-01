@@ -18,6 +18,7 @@ Bucket-level cooldown:
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import time
@@ -155,6 +156,46 @@ class ModelHealthStore:
         self._save(data)
 
 
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
+
+
+def extract_agy_conversation_id(raw_stdout: str) -> str | None:
+    """Extract the exact UUID `conversation_id` emitted by a finished `agy --output-format json` subprocess."""
+    text = (raw_stdout or "").strip()
+    if not text:
+        return None
+    for candidate in (text, *reversed(text.splitlines())):
+        candidate = candidate.strip()
+        if not candidate or not candidate.startswith("{"):
+            continue
+        try:
+            obj = json.loads(candidate)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            cid = obj.get("conversation_id")
+            if isinstance(cid, str) and _UUID_RE.match(cid.strip()):
+                return cid.strip()
+    return None
+
+
+def cleanup_agy_conversation(agy_bin: str, conversation_id: str | None) -> bool:
+    """Delete ONLY the exact finished worker UUID via `agy conversations clean --yes <uuid>`."""
+    if os.environ.get("LOOP_KEEP_AGY_CONVERSATIONS") == "1":
+        return False
+    cid = (conversation_id or "").strip()
+    if not agy_bin or not _UUID_RE.match(cid):
+        return False
+    try:
+        proc = subprocess.run(
+            [agy_bin, "conversations", "clean", "--yes", cid],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
 def run_agy_with_failover(
     *,
     stage: str,
@@ -181,6 +222,10 @@ def run_agy_with_failover(
         proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout + 30, check=False)
         dt = round(time.time() - t0, 2)
         last_proc = proc
+        # Clean up ONLY this finished stateless `agy --print` UUID after process exit so `/resume` stays clean.
+        cid = extract_agy_conversation_id(proc.stdout or "")
+        if cid and cmd:
+            cleanup_agy_conversation(cmd[0], cid)
         combined_err = (proc.stderr or "") + "\n" + (proc.stdout or "")
         if proc.returncode == 0:
             reason = "primary_ok" if model == primary else f"auto_failover_from_{primary}"

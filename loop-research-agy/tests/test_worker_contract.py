@@ -157,3 +157,39 @@ def test_agy_worker_codex_escalates_to_agy_on_failure(tmp_path: Path, monkeypatc
     assert result == DummyReply(answer="agy-rescue", score=7)
     assert metadata["thread_id"] == "agy-fb-1"
     assert any(e.get("escalated_to") == "agy" for e in metadata["failover_history"])
+
+
+def test_agy_worker_cleans_up_only_exact_uuid_after_exit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from loop_research.workers import _cleanup_agy_conversation
+    clean_log = tmp_path / "clean_calls.log"
+    uuid_val = "12345678-1234-4123-8123-123456789abc"
+
+    fake_agy = tmp_path / "fake-agy"
+    fake_agy.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        f"log = open({str(clean_log)!r}, 'a')\n"
+        "if len(sys.argv) >= 3 and sys.argv[1] == 'conversations' and sys.argv[2] == 'clean':\n"
+        "    log.write(' '.join(sys.argv[1:]) + '\\n')\n"
+        "    log.close()\n"
+        "    sys.exit(0)\n"
+        f"print(json.dumps({{'conversation_id': {uuid_val!r}, 'status': 'SUCCESS', 'structured_output': {{'answer': 'ok', 'score': 9}}}}))\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(fake_agy.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("LOOP_AGY_BINARY", str(fake_agy))
+    monkeypatch.delenv("LOOP_KEEP_AGY_CONVERSATIONS", raising=False)
+    monkeypatch.delenv("LOOP_DSH_ROLES", raising=False)
+    monkeypatch.delenv("LOOP_CODEX_ROLES", raising=False)
+
+    worker = AgyWorker(tmp_path / "run", timeout=30)
+    result, metadata = worker.run("planner", {"note": "hi"}, DummyReply, isolated=True)
+    assert result == DummyReply(answer="ok", score=9)
+    assert metadata["thread_id"] == uuid_val
+    assert clean_log.read_text(encoding="utf-8").strip() == f"conversations clean --yes {uuid_val}"
+
+    # Rejects non-UUID values and respects LOOP_KEEP_AGY_CONVERSATIONS=1
+    assert _cleanup_agy_conversation(str(fake_agy), "--older-than 1d") is False
+    assert _cleanup_agy_conversation(str(fake_agy), "not-a-uuid") is False
+    monkeypatch.setenv("LOOP_KEEP_AGY_CONVERSATIONS", "1")
+    assert _cleanup_agy_conversation(str(fake_agy), uuid_val) is False
