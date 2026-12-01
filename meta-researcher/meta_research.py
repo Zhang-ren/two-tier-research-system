@@ -33,7 +33,9 @@ from pydantic import BaseModel, ConfigDict, Field
 from config_loader import (
     DEFAULT_CONFIG_PATH,
     VALID_BACKEND_MODES,
+    is_backend_mode_confirmed,
     load_system_config,
+    resolve_codex_roles,
     resolve_dsh_roles,
     save_system_config,
 )
@@ -532,8 +534,11 @@ def cmd_approve(workspace: Path, approved_by: str = "user", backend_mode: str | 
     if chosen_backend_mode not in VALID_BACKEND_MODES:
         raise ValueError(f"Invalid execution_backend_mode: {chosen_backend_mode!r}; expected {VALID_BACKEND_MODES}")
 
-    # Persist unified per-workspace system_config.json so all components read the exact approved parameters
+    # Persist unified per-workspace system_config.json so all components read the exact approved parameters.
+    # Sticky backend choice: once confirmed at experiment start, remember it for all subsequent waves/rounds
+    # unless the user explicitly asks to switch via `--mode` or feedback.
     cfg["execution_backend_mode"] = chosen_backend_mode
+    cfg["backend_mode_confirmed"] = True
     cfg["scheduling"]["parallel_mode"] = parallel_mode
     save_system_config(cfg, workspace / "system_config.json")
 
@@ -559,7 +564,9 @@ def cmd_approve(workspace: Path, approved_by: str = "user", backend_mode: str | 
         "approved_paradigm_ids": [p["id"] for p in approved_paradigms],
         "parallel_mode": parallel_mode,
         "execution_backend_mode": chosen_backend_mode,
+        "backend_mode_confirmed": True,
         "active_dsh_roles": resolve_dsh_roles(cfg, chosen_backend_mode),
+        "active_codex_roles": resolve_codex_roles(cfg, chosen_backend_mode),
         "global_note": feedback.get("global_note", ""),
     }
     atomic_json(workspace / "approved_plan.json", approval_record)
@@ -701,6 +708,8 @@ def cmd_execute(
     cfg = load_system_config(workspace)
     active_mode = backend_mode or approval.get("execution_backend_mode") or cfg["execution_backend_mode"]
     dsh_roles = resolve_dsh_roles(cfg, active_mode)
+    codex_roles = resolve_codex_roles(cfg, active_mode)
+    codex_cfg = cfg.get("codex_settings", {})
 
     repo_dir = (workspace / "paradigms" / paradigm_id).resolve()
     spec_path = repo_dir / "study_spec.json"
@@ -714,16 +723,25 @@ def cmd_execute(
     env["LOOP_DSH_BINARY"] = cfg["dsh_settings"]["dsh_binary"]
     env["LOOP_DSH_ENV_FILE"] = cfg["dsh_settings"]["dsh_env_file"]
     env["LOOP_DSH_TIMEOUT"] = str(cfg["dsh_settings"]["dsh_timeout_seconds"])
+    env["LOOP_CODEX_ROLES"] = ",".join(codex_roles)
+    env["LOOP_CODEX_BINARY"] = str(codex_cfg.get("codex_binary") or shutil.which("codex") or "")
+    env["LOOP_CODEX_MODEL"] = str(codex_cfg.get("codex_model") or "")
+    env["LOOP_CODEX_TIMEOUT"] = str(codex_cfg.get("codex_timeout_seconds", 180))
+    env["LOOP_CODEX_SANDBOX"] = str(codex_cfg.get("codex_sandbox", "read-only"))
     if gpu_index is not None:
         env["CUDA_VISIBLE_DEVICES"] = str(gpu_index)
     print(
         f"=== EXECUTING {paradigm_id} | mode={active_mode} | GPU={gpu_index} "
-        f"| agy_chain={' -> '.join(tier1_chain)} | dsh_roles={env['LOOP_DSH_ROLES'] or '<disabled>'} ===",
+        f"| agy_chain={' -> '.join(tier1_chain)} "
+        f"| dsh_roles={env['LOOP_DSH_ROLES'] or '<disabled>'} "
+        f"| codex_roles={env['LOOP_CODEX_ROLES'] or '<disabled>'} ===",
         flush=True,
     )
 
     if not (run_dir / "state.json").is_file():
         for attempt in range(3):
+            if (run_dir / "state.json").is_file():
+                break
             if run_dir.exists() and not (run_dir / "state.json").is_file():
                 shutil.rmtree(run_dir)
             init_proc = subprocess.run(
@@ -895,8 +913,11 @@ def cmd_status(workspace: Path) -> None:
     approval = json.loads((workspace / "approved_plan.json").read_text()) if (workspace / "approved_plan.json").is_file() else {}
     history = json.loads((workspace / "paradigm_history.json").read_text()) if (workspace / "paradigm_history.json").is_file() else []
     hw = json.loads((workspace / "hardware_profile.json").read_text()) if (workspace / "hardware_profile.json").is_file() else probe_hardware(workspace)
+    cfg = load_system_config(workspace)
     print(json.dumps({
         "hardware": hw,
+        "execution_backend_mode": cfg.get("execution_backend_mode"),
+        "backend_mode_confirmed": is_backend_mode_confirmed(cfg),
         "has_draft": bool(draft),
         "revision_number": draft.get("revision_number"),
         "approved": bool(approval.get("approved")),

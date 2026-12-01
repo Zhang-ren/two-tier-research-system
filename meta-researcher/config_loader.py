@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Single-Source-of-Truth Configuration Loader for the Two-Tier Research System.
 
-Reads all user-configurable parameters (backend mode `hybrid_dsh` vs `pure_agy`, dsh role split,
-model failover chains, GPU parallel scheduling, Tier-1 V3 defaults, and tool paths) from:
+Reads all user-configurable parameters (backend mode `hybrid_dsh` / `hybrid_codex` / `pure_codex` /
+`pure_agy`, sticky confirmation state, dsh & codex CLI role splits, model failover chains, GPU
+parallel scheduling, Tier-1 V3 defaults, and tool paths) from:
   1. `<workspace>/system_config.json` (optional per-workspace override), merged onto
   2. `<meta-researcher>/system_config.json` (project default).
 """
@@ -14,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "system_config.json"
-VALID_BACKEND_MODES = ("hybrid_dsh", "pure_agy")
+VALID_BACKEND_MODES = ("hybrid_dsh", "hybrid_codex", "pure_codex", "pure_agy")
 
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -47,14 +48,38 @@ def save_system_config(cfg: dict[str, Any], path: Path) -> None:
     tmp.replace(path)
 
 
+def is_backend_mode_confirmed(cfg: dict[str, Any]) -> bool:
+    """Return True if the user already confirmed the execution backend mode for this project/workspace."""
+    return bool(cfg.get("backend_mode_confirmed", False))
+
+
 def resolve_dsh_roles(cfg: dict[str, Any], mode_override: str | None = None) -> list[str]:
-    """Return active Tier-1 roles delegated to dsh (empty list in `pure_agy` mode)."""
+    """Return active Tier-1 roles delegated to dsh (non-empty ONLY in `hybrid_dsh` mode)."""
     mode = mode_override or cfg.get("execution_backend_mode", "hybrid_dsh")
     if mode not in VALID_BACKEND_MODES:
         raise ValueError(f"Unsupported execution_backend_mode: {mode!r}")
-    if mode == "pure_agy":
+    if mode != "hybrid_dsh":
         return []
     dsh_cfg = cfg.get("dsh_settings", {})
     protected = set(dsh_cfg.get("protected_agy_only_roles", []))
     delegated = list(dsh_cfg.get("delegated_tier1_roles", []))
     return [r for r in delegated if r not in protected]
+
+
+def resolve_codex_roles(cfg: dict[str, Any], mode_override: str | None = None) -> list[str]:
+    """Return active Tier-1 roles delegated to `codex` CLI (`hybrid_codex` or `pure_codex`)."""
+    mode = mode_override or cfg.get("execution_backend_mode", "hybrid_dsh")
+    if mode not in VALID_BACKEND_MODES:
+        raise ValueError(f"Unsupported execution_backend_mode: {mode!r}")
+    codex_cfg = cfg.get("codex_settings", {})
+    dsh_cfg = cfg.get("dsh_settings", {})
+    if mode == "hybrid_codex":
+        protected = set(dsh_cfg.get("protected_agy_only_roles", []))
+        delegated = list(codex_cfg.get("delegated_tier1_roles") or dsh_cfg.get("delegated_tier1_roles", []))
+        return [r for r in delegated if r not in protected]
+    if mode == "pure_codex":
+        return list(codex_cfg.get("all_tier1_roles") or [
+            "planner", "analyst", "research-query", "literature-screen",
+            "orthogonality-review", "memory-logic-review", "coder", "reviewer", "curator",
+        ])
+    return []

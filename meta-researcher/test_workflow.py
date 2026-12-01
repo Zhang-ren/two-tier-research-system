@@ -130,8 +130,8 @@ def test_workflow_with_gantt_and_sop() -> None:
         # 5. Bucket-level model failover test (429 on claude-opus cools ENTIRE claude_bucket -> skips sonnet -> routes directly to gemini-4-hydrogen-high)
         import model_router as mrot
         assert mrot.MODEL_CHAINS["survey"][0] == "gemini-4-hydrogen-high"
-        assert mrot.MODEL_CHAINS["build"] == ["claude-opus-5-5-medium", "gemini-4-hydrogen-high", "gemini-4-argon-medium"]
-        assert mrot.MODEL_CHAINS["tier1"] == ["claude-sonnet-5-5-medium", "gemini-4-argon-medium", "gemini-4-hydrogen-medium"]
+        assert mrot.MODEL_CHAINS["build"] == ["claude-opus-5-5-medium", "gemini-4-hydrogen-high", "gemini-4-neon-medium"]
+        assert mrot.MODEL_CHAINS["tier1"] == ["claude-sonnet-5-5-medium", "gemini-4-neon-medium", "gemini-4-hydrogen-medium"]
         assert mrot.parse_reset_seconds("Individual quota reached. Resets in 37m44s.") == 37 * 60 + 44
         store = mrot.ModelHealthStore(ws / "model_health.json")
         store.mark_bucket_cooldown("claude-opus-5-5-medium", "RESOURCE_EXHAUSTED (code 429)", 1200)
@@ -139,36 +139,61 @@ def test_workflow_with_gantt_and_sop() -> None:
         assert store.is_bucket_cooling("claude-sonnet-5-5-medium")[0] is True  # shared claude_bucket!
         assert store.is_bucket_cooling("gemini-4-hydrogen-high")[0] is False  # separate gemini_bucket!
 
-        # 6. Unified system_config.json + Dual Mode (`hybrid_dsh` vs `pure_agy`) tests
+        # 6. Unified system_config.json + 4 Backend Modes (`hybrid_dsh` / `hybrid_codex` / `pure_codex` / `pure_agy`) & sticky confirmation
         import config_loader as cl
         cfg = cl.load_system_config()
         assert cfg["execution_backend_mode"] in cl.VALID_BACKEND_MODES
-        assert set(cl.resolve_dsh_roles(cfg, "hybrid_dsh")) == {
+        assert cl.is_backend_mode_confirmed(cfg) is False
+        expected_non_dir = {
             "orthogonality-review",
             "memory-logic-review",
             "coder",
             "reviewer",
             "curator",
         }
+        assert set(cl.resolve_dsh_roles(cfg, "hybrid_dsh")) == expected_non_dir
+        assert cl.resolve_codex_roles(cfg, "hybrid_dsh") == []
+        assert set(cl.resolve_codex_roles(cfg, "hybrid_codex")) == expected_non_dir
+        assert cl.resolve_dsh_roles(cfg, "hybrid_codex") == []
+        assert len(cl.resolve_codex_roles(cfg, "pure_codex")) == 9
+        assert cl.resolve_dsh_roles(cfg, "pure_codex") == []
         assert cl.resolve_dsh_roles(cfg, "pure_agy") == []
+        assert cl.resolve_codex_roles(cfg, "pure_agy") == []
         assert set(mrot.DSH_DELEGATED_TIER1_ROLES).isdisjoint(set(mrot.AGY_PROTECTED_ROLES))
         for protected in ("survey", "revise", "build", "repair", "planner", "analyst", "research-query", "literature-screen"):
             assert protected in mrot.AGY_PROTECTED_ROLES
             assert protected not in mrot.DSH_DELEGATED_TIER1_ROLES
 
-        # Approve in pure_agy mode -> must persist pure_agy & empty active_dsh_roles
+        # Approve in hybrid_codex -> sticky persistence
+        app_codex = mr.cmd_approve(ws, approved_by="tester", backend_mode="hybrid_codex")
+        assert app_codex["execution_backend_mode"] == "hybrid_codex"
+        assert app_codex["backend_mode_confirmed"] is True
+        assert set(app_codex["active_codex_roles"]) == expected_non_dir
+        assert cl.is_backend_mode_confirmed(cl.load_system_config(ws)) is True
+        assert mr.cmd_approve(ws, approved_by="tester")["execution_backend_mode"] == "hybrid_codex"
+
+        # Approve in pure_codex
+        app_pure_codex = mr.cmd_approve(ws, approved_by="tester", backend_mode="pure_codex")
+        assert app_pure_codex["execution_backend_mode"] == "pure_codex"
+        assert len(app_pure_codex["active_codex_roles"]) == 9
+
+        # Approve in pure_agy mode -> must persist pure_agy & empty dsh/codex roles
         app_pure = mr.cmd_approve(ws, approved_by="tester", backend_mode="pure_agy")
         assert app_pure["execution_backend_mode"] == "pure_agy"
         assert app_pure["active_dsh_roles"] == []
+        assert app_pure["active_codex_roles"] == []
         assert cl.load_system_config(ws)["execution_backend_mode"] == "pure_agy"
 
         # Approve in hybrid_dsh mode -> must persist hybrid_dsh & 5 non-directional roles
         app_hyb = mr.cmd_approve(ws, approved_by="tester", backend_mode="hybrid_dsh")
         assert app_hyb["execution_backend_mode"] == "hybrid_dsh"
         assert len(app_hyb["active_dsh_roles"]) == 5
+        assert app_hyb["active_codex_roles"] == []
         assert cl.load_system_config(ws)["execution_backend_mode"] == "hybrid_dsh"
         board_html = (ws / "review_board.html").read_text(encoding="utf-8")
         assert "setBackendMode('hybrid_dsh')" in board_html
+        assert "setBackendMode('hybrid_codex')" in board_html
+        assert "setBackendMode('pure_codex')" in board_html
         assert "setBackendMode('pure_agy')" in board_html
 
         print("ALL_UPGRADED_WORKFLOW_TESTS_PASSED")

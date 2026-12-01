@@ -47,10 +47,51 @@ DSH_FORBIDDEN_DIRECTION_ROLES = frozenset({
 def dsh_executable() -> str | None:
     candidate = os.environ.get("LOOP_DSH_BINARY") or shutil.which("dsh") or str(Path.home() / ".local" / "bin" / "dsh")
     if candidate:
-        path = Path(candidate)
+        path = Path(candidate).expanduser()
         if path.is_file() and os.access(path, os.X_OK):
             return str(path)
     return None
+
+
+def codex_cli_executable() -> str | None:
+    candidate = os.environ.get("LOOP_CODEX_BINARY") or shutil.which("codex")
+    if candidate:
+        path = Path(candidate).expanduser()
+        if path.is_file() and os.access(path, os.X_OK):
+            return str(path)
+    return None
+
+
+def _parse_codex_jsonl(raw: str) -> tuple[str | None, dict]:
+    final_text = None
+    meta: dict = {}
+    for line in (raw or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            ev = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        if ev.get("type") == "thread.started" and ev.get("thread_id"):
+            meta["thread_id"] = ev["thread_id"]
+        if ev.get("type") == "turn.completed" and isinstance(ev.get("usage"), dict):
+            u = ev["usage"]
+            inp = int(u.get("input_tokens", 0) or 0)
+            outp = int(u.get("output_tokens", 0) or 0)
+            meta["usage"] = {
+                "input_tokens": inp,
+                "output_tokens": outp,
+                "cache_read_tokens": int(u.get("cached_input_tokens", 0) or 0),
+                "total_tokens": inp + outp,
+            }
+        item = ev.get("item")
+        if ev.get("type") == "item.completed" and isinstance(item, dict):
+            if item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+                final_text = item["text"]
+    return final_text, meta
 
 
 def _load_dsh_env_file() -> dict[str, str]:
@@ -330,7 +371,7 @@ class AgyWorker:
         return any(p in low for p in (
             "resource_exhausted", "code 429", '"error_code":429', "individual quota reached",
             "quota reached", "rate limit", "unavailable", "code 503", "no capacity available",
-            "deadline_exceeded", "print_timeout",
+            "deadline_exceeded", "print_timeout", "invalid model selection", "not recognized as a known model",
         ))
 
     @staticmethod
@@ -552,6 +593,118 @@ class AgyWorker:
                 "escalated_to": "agy",
             })
 
+        # Codex CLI Routing (`hybrid_codex` for T<=5 non-directional roles, or `pure_codex` for all Tier-1 roles):
+        # runs `codex exec --output-schema <schema.json> -o <last_msg> --json -` and auto-escalates to `agy` on failure.
+        codex_roles_cfg = {
+            r.strip() for r in os.environ.get("LOOP_CODEX_ROLES", "").split(",") if r.strip()
+        }
+        codex_bin = codex_cli_executable()
+        if ("*" in codex_roles_cfg or role in codex_roles_cfg) and codex_bin:
+            codex_env = dict(os.environ)
+            codex_env["TMPDIR"] = str(temporary)
+            codex_timeout = min(self.timeout, int(os.environ.get("LOOP_CODEX_TIMEOUT", "180")))
+            codex_model = os.environ.get("LOOP_CODEX_MODEL", "").strip()
+            codex_sandbox = os.environ.get("LOOP_CODEX_SANDBOX", "read-only").strip() or "read-only"
+            codex_last_msg = directory / "codex_last_message.json"
+            codex_cmd = [
+                codex_bin, "exec",
+                "--sandbox", codex_sandbox,
+                "--skip-git-repo-check",
+                "--ephemeral",
+                "--output-schema", str(schema_path),
+                "-o", str(codex_last_msg),
+                "--json",
+            ]
+            if codex_model:
+                codex_cmd += ["--model", codex_model]
+            codex_cmd.append("-")
+            codex_started = time.time()
+            codex_reason = None
+            codex_proc = None
+            with ((directory / "codex_output.jsonl").open("w") as codex_out,
+                  (directory / "codex_stderr.log").open("w") as codex_err):
+                codex_proc = subprocess.Popen(
+                    codex_cmd,
+                    cwd=directory, stdout=codex_out, stderr=codex_err,
+                    stdin=subprocess.PIPE, env=codex_env, start_new_session=True,
+                )
+                assert codex_proc.stdin is not None
+                try:
+                    codex_proc.stdin.write(prompt.encode("utf-8"))
+                    codex_proc.stdin.close()
+                except BrokenPipeError:
+                    pass
+                while codex_proc.poll() is None:
+                    if cancel_check and cancel_check():
+                        codex_reason = "cancelled"
+                    elif time.time() - codex_started > codex_timeout:
+                        codex_reason = "timeout"
+                    if codex_reason:
+                        try:
+                            os.killpg(codex_proc.pid, signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+                        try:
+                            codex_proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            try:
+                                os.killpg(codex_proc.pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                            codex_proc.wait()
+                        break
+                    time.sleep(0.2)
+            if codex_reason == "cancelled":
+                raise WorkerCancelled(f"{call_id}: cancelled during codex execution")
+            raw_codex = (directory / "codex_output.jsonl").read_text(encoding="utf-8", errors="replace")
+            final_codex, codex_meta = _parse_codex_jsonl(raw_codex)
+            if codex_last_msg.is_file():
+                last_txt = codex_last_msg.read_text(encoding="utf-8", errors="replace").strip()
+                if last_txt:
+                    final_codex = last_txt
+            codex_ok = False
+            codex_err_msg = ""
+            if not codex_reason and codex_proc.returncode == 0 and final_codex:
+                try:
+                    parsed_obj = _extract_json_object(final_codex)
+                    result = response.model_validate(parsed_obj)
+                    codex_ok = True
+                except Exception as exc:
+                    codex_err_msg = f"codex_validation_error: {str(exc)[:220]}"
+            else:
+                codex_err_msg = f"codex_exit={codex_proc.returncode}, reason={codex_reason}"
+            if codex_ok:
+                (directory / "output.json").write_text(raw_codex, encoding="utf-8")
+                (directory / "stderr.log").write_text(
+                    (directory / "codex_stderr.log").read_text(encoding="utf-8", errors="replace"),
+                    encoding="utf-8",
+                )
+                finished = time.time()
+                model_label = f"codex:{codex_model or 'default'}"
+                metadata = {
+                    "call_id": call_id, "role": role, "started": started, "finished": finished,
+                    "exit_code": 0, "reason": None, "directory": str(directory),
+                    "usage": codex_meta.get("usage"), "thread_id": codex_meta.get("thread_id"),
+                    "backend": "codex",
+                    "model_requested": model_label,
+                    "model_actual": model_label,
+                    "failover_history": failover_history,
+                    "isolated": True, "native_memory": False,
+                    "isolation_backend": f"codex-{codex_sandbox}",
+                    "host_tool_bridge_inherited": False,
+                    "input_sha256": digest((directory / "input.json").read_bytes()),
+                }
+                atomic(directory / "metadata.json", canonical(metadata))
+                atomic(directory / "result.json", canonical(result.model_dump()))
+                return result, metadata
+            failover_history.append({
+                "model": f"codex:{codex_model or 'default'}",
+                "exit_code": codex_proc.returncode if codex_proc else -1,
+                "reason": codex_reason or codex_err_msg,
+                "failover_triggered": True,
+                "escalated_to": "agy",
+            })
+
         binary = agy_executable()
         candidates = self._candidate_models()
         primary_requested = self.model or os.environ.get("LOOP_AGY_MODEL")
@@ -610,7 +763,15 @@ class AgyWorker:
                     self._record_bucket_event(cand_model, requested=primary_requested, reason="auto_failover_success")
                 break
             combined = stderr_text + "\n" + raw_output
-            is_quota = (reason == "timeout") or self._is_failover_error(combined)
+            low_comb = combined.lower()
+            is_non_bucket_failover = (
+                (reason == "timeout")
+                or ("deadline_exceeded" in low_comb)
+                or ("print_timeout" in low_comb)
+                or ("invalid model selection" in low_comb)
+                or ("not recognized as a known model" in low_comb)
+            )
+            is_quota = is_non_bucket_failover or self._is_failover_error(combined)
             failover_history.append({
                 "model": cand_model,
                 "exit_code": process.returncode,
@@ -618,8 +779,9 @@ class AgyWorker:
                 "failover_triggered": is_quota,
             })
             if is_quota and idx + 1 < len(candidates):
-                cd = self._parse_reset_seconds(combined)
-                self._record_bucket_event(cand_model, cooldown_s=cd, reason=combined.strip()[-200:])
+                if not is_non_bucket_failover:
+                    cd = self._parse_reset_seconds(combined)
+                    self._record_bucket_event(cand_model, cooldown_s=cd, reason=combined.strip()[-200:])
                 continue
             break
 

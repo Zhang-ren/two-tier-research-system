@@ -1,9 +1,36 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "execution_backend_mode": "pure_agy",
+  "backend_mode_confirmed": false,
   "available_backend_modes": {
     "hybrid_dsh": "T=5 混合降本模式：5 个非方向高频角色（orthogonality-review/memory-logic-review/coder/reviewer/curator）优先走 dsh（失败自动升级 agy），全部长程规划与方向把控 100% 锁定 agy。",
-    "pure_agy": "纯 agy 模式：全链路 100% 使用 agy（自动启用跨额度桶 Claude ↔ Gemini 容灾），完全不调用 dsh。"
+    "hybrid_codex": "T=5 混合 Codex 模式：5 个非方向高频角色优先走 codex CLI（codex exec，失败自动升级 agy），全部长程规划与方向把控 100% 锁定 agy。",
+    "pure_codex": "纯 Codex 执行模式：全部 Tier-1 执行角色优先走 codex CLI（codex exec --output-schema，失败自动回退 agy）。",
+    "pure_agy": "纯 agy 模式：全链路 100% 使用 agy（自动启用跨额度桶 Claude ↔ Gemini 容灾），不调用 dsh 或 codex。"
+  },
+  "codex_settings": {
+    "codex_binary": "",
+    "codex_model": "",
+    "codex_timeout_seconds": 180,
+    "codex_sandbox": "read-only",
+    "delegated_tier1_roles": [
+      "orthogonality-review",
+      "memory-logic-review",
+      "coder",
+      "reviewer",
+      "curator"
+    ],
+    "all_tier1_roles": [
+      "planner",
+      "analyst",
+      "research-query",
+      "literature-screen",
+      "orthogonality-review",
+      "memory-logic-review",
+      "coder",
+      "reviewer",
+      "curator"
+    ]
   },
   "dsh_settings": {
     "difficulty_threshold": 5,
@@ -31,27 +58,27 @@
   "model_chains": {
     "survey": [
       "gemini-4-hydrogen-high",
-      "gemini-4-argon-medium",
+      "gemini-4-neon-medium",
       "claude-opus-5-5-medium"
     ],
     "revise": [
       "gemini-4-hydrogen-high",
-      "gemini-4-argon-medium",
+      "gemini-4-neon-medium",
       "claude-opus-5-5-medium"
     ],
     "build": [
       "claude-opus-5-5-medium",
       "gemini-4-hydrogen-high",
-      "gemini-4-argon-medium"
+      "gemini-4-neon-medium"
     ],
     "repair": [
       "claude-opus-5-5-medium",
       "gemini-4-hydrogen-high",
-      "gemini-4-argon-medium"
+      "gemini-4-neon-medium"
     ],
     "tier1": [
       "claude-sonnet-5-5-medium",
-      "gemini-4-argon-medium",
+      "gemini-4-neon-medium",
       "gemini-4-hydrogen-medium"
     ]
   },

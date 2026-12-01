@@ -41,6 +41,8 @@ def render_review_board(workspace: Path) -> Path:
         _SYS_CFG = {}
     _MODEL_CHAINS = _SYS_CFG.get("model_chains", {})
     _DSH_ROLES = _SYS_CFG.get("dsh_settings", {}).get("delegated_tier1_roles", [])
+    _CODEX_ROLES = _SYS_CFG.get("codex_settings", {}).get("delegated_tier1_roles", _DSH_ROLES)
+    _CODEX_ALL_ROLES = _SYS_CFG.get("codex_settings", {}).get("all_tier1_roles", [])
     _AGY_PROTECTED = _SYS_CFG.get("dsh_settings", {}).get("protected_agy_only_roles", [])
 
     payload = {
@@ -51,6 +53,9 @@ def render_review_board(workspace: Path) -> Path:
         "system_config": _SYS_CFG,
         "model_chains": _MODEL_CHAINS,
         "dsh_roles": list(_DSH_ROLES),
+        "codex_roles": list(_CODEX_ROLES),
+        "codex_all_roles": list(_CODEX_ALL_ROLES),
+        "backend_mode_confirmed": bool(_SYS_CFG.get("backend_mode_confirmed", False) or approval.get("backend_mode_confirmed", False)),
         "agy_protected_roles": list(_AGY_PROTECTED),
         "model_health": model_health,
         "proposal": proposal,
@@ -604,20 +609,34 @@ function renderHardwareAndGantt() {{
     return rem > 0 ? `<span class="chip" style="border-color:#f59e0b;color:#fcd34d;">${{esc(b)}} 冷却中 (剩 ${{Math.ceil(rem/60)}}m)</span>`
                    : `<span class="chip" style="border-color:#22c55e;color:#86efac;">${{esc(b)}} 正常</span>`;
   }}).join(" ");
-  const isHybrid = state.execution_backend_mode === "hybrid_dsh";
+  const mode = state.execution_backend_mode || "pure_agy";
+  const confirmedBadge = DATA.backend_mode_confirmed
+    ? `<span class="chip" style="border-color:#22c55e;color:#86efac;">🔒 已首次确认并锁定（后续轮次默认沿用，除非您主动要求切换）</span>`
+    : `<span class="chip" style="border-color:#f59e0b;color:#fcd34d;">⚠️ 课题首次启动需选定执行后端（选定后后续不再重复询问）</span>`;
+  let execDetailHtml = `已切为 <strong>纯 agy 模式</strong>（dsh 与 codex 关闭，全链路走 agy 跨桶容灾）`;
+  if (mode === "hybrid_dsh") {{
+    execDetailHtml = `优先 <code>dsh</code>（失败自动升级 agy）：<code>${{esc((DATA.dsh_roles || []).join(", "))}}</code>`;
+  }} else if (mode === "hybrid_codex") {{
+    execDetailHtml = `优先 <code>codex CLI</code>（失败自动升级 agy）：<code>${{esc((DATA.codex_roles || []).join(", "))}}</code>`;
+  }} else if (mode === "pure_codex") {{
+    execDetailHtml = `全部 Tier-1 执行角色优先走 <code>codex CLI</code>（失败自动回退 agy）：<code>${{esc((DATA.codex_all_roles || []).join(", "))}}</code>`;
+  }}
   document.getElementById("model-routing-box").innerHTML = `
     <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
       <h4 style="margin:0;">执行后端模式选择 & 统一配置（统一读取 <code>system_config.json</code>）</h4>
       <div class="mode-switch">
-        <button class="${{isHybrid ? 'active' : ''}}" onclick="setBackendMode('hybrid_dsh')">🟢 混合降本模式 (hybrid_dsh · T=5)</button>
-        <button class="${{!isHybrid ? 'active' : ''}}" onclick="setBackendMode('pure_agy')">🔵 纯 agy 模式 (pure_agy)</button>
+        <button class="${{mode === 'hybrid_dsh' ? 'active' : ''}}" onclick="setBackendMode('hybrid_dsh')">🟢 混合 dsh (hybrid_dsh)</button>
+        <button class="${{mode === 'hybrid_codex' ? 'active' : ''}}" onclick="setBackendMode('hybrid_codex')">🟣 混合 Codex (hybrid_codex)</button>
+        <button class="${{mode === 'pure_codex' ? 'active' : ''}}" onclick="setBackendMode('pure_codex')">🟠 纯 Codex (pure_codex)</button>
+        <button class="${{mode === 'pure_agy' ? 'active' : ''}}" onclick="setBackendMode('pure_agy')">🔵 纯 agy (pure_agy)</button>
       </div>
     </div>
+    <div class="chips" style="margin-bottom:6px;">${{confirmedBadge}}</div>
     <div style="font-size:12.5px;color:#cbd5e1;line-height:1.8;">
       <div><strong>Stage A/B（调研/修订 · agy）</strong>：${{esc((chains.survey || []).join(" → "))}}</div>
       <div><strong>Stage D1（自主建库/修复 · agy）</strong>：${{esc((chains.build || []).join(" → "))}}</div>
-      <div><strong>Stage D2 规划与方向控制（planner / analyst / research-query / literature-screen · 100% 锁定 agy）</strong>：${{esc((chains.tier1 || []).join(" → "))}}</div>
-      <div><strong>Stage D2 执行/审核/提炼（T≤5）</strong>：${{isHybrid ? `优先 <code>dsh</code>（失败自动升级 agy）：<code>${{esc((DATA.dsh_roles || []).join(", "))}}</code>` : `已切为 <strong>纯 agy 模式</strong>（dsh 关闭，全链路走 agy 跨桶容灾）`}}</div>
+      <div><strong>Stage D2 规划与方向控制（planner / analyst / research-query / literature-screen）</strong>：${{mode === 'pure_codex' ? '优先 <code>codex CLI</code>（失败自动回退 agy）' : '100% 锁定 agy：' + esc((chains.tier1 || []).join(" → "))}}</div>
+      <div><strong>Stage D2 执行/审核/提炼（T≤5）</strong>：${{execDetailHtml}}</div>
     </div>
     ${{bucketBadges ? `<div class="chips">${{bucketBadges}}</div>` : `<div class="muted" style="margin-top:4px;">当前各额度桶健康正常（无冷却事件）。</div>`}}
   `;
@@ -826,7 +845,13 @@ function updateSummary() {{
   const nDis = vals.filter(v => v === "discuss").length;
   const nRej = vals.filter(v => v === "reject").length;
   const modeLabel = state.parallel_mode === "parallel_dual_gpu" ? "⚡双卡并行" : "🐢单卡串行";
-  const backendLabel = state.execution_backend_mode === "hybrid_dsh" ? "🟢混合dsh(T=5)" : "🔵纯agy";
+  const backendLabelMap = {{
+    hybrid_dsh: "🟢混合dsh(T=5)",
+    hybrid_codex: "🟣混合Codex(T=5)",
+    pure_codex: "🟠纯Codex",
+    pure_agy: "🔵纯agy"
+  }};
+  const backendLabel = backendLabelMap[state.execution_backend_mode] || state.execution_backend_mode;
   document.getElementById("live-summary").innerHTML =
     `当前勾选：<strong>✅ 批准 ${{nApp}}</strong> · <strong>💬 讨论 ${{nDis}}</strong> · <strong>❌ 淘汰 ${{nRej}}</strong> · 调度：<strong>${{modeLabel}}</strong> · 后端：<strong>${{backendLabel}}</strong>`;
 }}

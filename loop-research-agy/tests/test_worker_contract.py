@@ -99,3 +99,61 @@ def test_agy_worker_raises_on_nonzero_exit(tmp_path: Path, monkeypatch: pytest.M
     worker = AgyWorker(tmp_path / "run", timeout=30)
     with pytest.raises(WorkerFailure):
         worker.run("planner", {"note": "fail"}, DummyReply)
+
+
+def test_agy_worker_delegates_to_codex_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    fake_codex = tmp_path / "fake-codex"
+    fake_codex.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "assert args[0] == 'exec'\n"
+        "assert '--output-schema' in args and '-o' in args and '--json' in args\n"
+        "out_path = Path(args[args.index('-o') + 1])\n"
+        "prompt = sys.stdin.read()\n"
+        "assert 'codex-payload' in prompt\n"
+        "out_path.write_text(json.dumps({'answer': 'from-codex', 'score': 99}), encoding='utf-8')\n"
+        "print(json.dumps({'type': 'thread.started', 'thread_id': 'codex-thr-1'}))\n"
+        "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': '{\"answer\":\"from-codex\",\"score\":99}'}}))\n"
+        "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 120, 'cached_input_tokens': 20, 'output_tokens': 30}}))\n",
+        encoding="utf-8",
+    )
+    fake_codex.chmod(fake_codex.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("LOOP_CODEX_BINARY", str(fake_codex))
+    monkeypatch.setenv("LOOP_CODEX_ROLES", "coder,reviewer")
+    monkeypatch.delenv("LOOP_DSH_ROLES", raising=False)
+
+    worker = AgyWorker(tmp_path / "run", timeout=30)
+    result, metadata = worker.run("coder", {"note": "codex-payload"}, DummyReply, isolated=True)
+    assert result == DummyReply(answer="from-codex", score=99)
+    assert metadata["backend"] == "codex"
+    assert metadata["thread_id"] == "codex-thr-1"
+    assert metadata["usage"]["total_tokens"] == 150
+    assert (Path(metadata["directory"]) / "result.json").is_file()
+
+
+def test_agy_worker_codex_escalates_to_agy_on_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    fail_codex = tmp_path / "fail-codex"
+    fail_codex.write_text("#!/bin/sh\necho 'codex boom' >&2\nexit 1\n", encoding="utf-8")
+    fail_codex.chmod(fail_codex.stat().st_mode | stat.S_IEXEC)
+
+    fake_agy = tmp_path / "fake-agy"
+    fake_agy.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json\n"
+        "print(json.dumps({'conversation_id': 'agy-fb-1', 'status': 'SUCCESS', 'structured_output': {'answer': 'agy-rescue', 'score': 7}}))\n",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(fake_agy.stat().st_mode | stat.S_IEXEC)
+
+    monkeypatch.setenv("LOOP_CODEX_BINARY", str(fail_codex))
+    monkeypatch.setenv("LOOP_CODEX_ROLES", "coder")
+    monkeypatch.setenv("LOOP_AGY_BINARY", str(fake_agy))
+    monkeypatch.delenv("LOOP_DSH_ROLES", raising=False)
+
+    worker = AgyWorker(tmp_path / "run", timeout=30)
+    result, metadata = worker.run("coder", {"note": "rescue-me"}, DummyReply, isolated=True)
+    assert result == DummyReply(answer="agy-rescue", score=7)
+    assert metadata["thread_id"] == "agy-fb-1"
+    assert any(e.get("escalated_to") == "agy" for e in metadata["failover_history"])

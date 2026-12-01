@@ -11,8 +11,8 @@
 ```text
 Stage A (survey)        ──▶ 读取你的 goal.json + 自动探测 CPU/RAM/GPU + 文献调研 + 候选方向 + 动态甘特图 HTML 评审板（零执行）
 Stage B (review/revise) ──▶ 用户在 review_board.html 勾选/改优先级/切并行与后端模式/写批注 ──▶ 多轮 revise
-Stage C (approve)       ──▶ 确认执行后端模式 (pure_agy | hybrid_dsh) 并签字 ──▶ approved_plan.json + system_config.json
-Stage D (build/auto)    ──▶ 硬件感知多卡并行调度 + 跨桶容灾 / 可选 dsh 混合降本 + Tier-1 V3 多分支 Pareto 迭代
+Stage C (approve)       ──▶ 实验首次确认执行后端 (pure_agy | hybrid_dsh | hybrid_codex | pure_codex) 并签字（后续默认沿用不再重复询问）──▶ approved_plan.json + system_config.json
+Stage D (build/auto)    ──▶ 硬件感知多卡并行调度 + 跨桶容灾 / 可选 dsh 或 codex CLI 执行 + Tier-1 V3 多分支 Pareto 迭代
 Stage E (audit)         ──▶ 可选冻结裁判校验 + 评测协议/零泄漏/多种子复核 + 结果自动回填评审板
 ```
 
@@ -21,9 +21,12 @@ Stage E (audit)         ──▶ 可选冻结裁判校验 + 评测协议/零泄
 - **可选冻结裁判**：支持在 `goal.json` 中挂载外部只读 `frozen_harness_dir` 与 `read_only_paths` 防篡改；留空则由 Tier-2 Builder 按你的 `evaluation_protocol` 自动生成独立评测脚本。
 - **零本机路径硬编码**：`system_config.json` 中所有二进制与 Python 路径默认留空自动探测。
 
-### 2. 统一参数配置中心 & 双模式并存 (`meta-researcher/system_config.json`)
-- **`pure_agy`（默认，开箱即用）**：全链路 100% 使用 `agy`（自动启用跨额度桶 `claude_bucket` ↔ `gemini_bucket` 容灾），完全无需安装 `dsh`。
-- **`hybrid_dsh`（可选 T=5 混合降本模式）**：将 5 个非方向高频角色（`orthogonality-review`、`memory-logic-review`、`coder`、`reviewer`、`curator`）优先路由给本地 `dsh`，遇 JSON/Pydantic 校验失败或超时**自动无缝升级 `agy`**；全部长程规划与方向把控角色（`survey`、`revise`、`build`、`repair`、`planner`、`analyst`、`research-query`、`literature-screen`）通过 `DSH_FORBIDDEN_DIRECTION_ROLES` **100% 硬锁定 `agy`**。
+### 2. 统一参数配置中心 & 四模式执行后端 (`meta-researcher/system_config.json`)
+- **一次选定、后续沿用**：仅在实验/课题最开始（`backend_mode_confirmed = false`）询问用户选择一次执行后端；确认后持久化至 `<workspace>/system_config.json`，后续所有波次与轮次直接沿用，不再重复打扰，除非用户主动要求切换。
+- **`pure_agy`（默认，开箱即用）**：全链路 100% 使用 `agy`（自动启用跨额度桶 `claude_bucket` ↔ `gemini_bucket` 容灾），无需额外安装 `dsh` 或 `codex`。
+- **`hybrid_dsh`（T=5 混合降本模式）**：将 5 个非方向高频角色（`orthogonality-review`、`memory-logic-review`、`coder`、`reviewer`、`curator`）优先路由给本地 `dsh`，遇 JSON/Pydantic 校验失败或超时**自动无缝升级 `agy`**；全部长程规划与方向把控角色通过 `DSH_FORBIDDEN_DIRECTION_ROLES` **100% 硬锁定 `agy`**。
+- **`hybrid_codex`（T=5 混合 Codex 模式）**：将上述 5 个非方向高频角色优先路由给本地 **`codex` CLI**（`codex exec --output-schema`），失败或超时**自动无缝升级 `agy`**；规划与方向把控 100% 锁定 `agy`。
+- **`pure_codex`（纯 Codex 执行模式）**：全部 Tier-1 执行角色优先走本地 `codex` CLI，失败自动回退 `agy`。
 
 ### 3. Tier-2 战略层 (`meta-researcher/`)
 - **交互式评审板 (`review_board.py`)**：单文件零 CDN 依赖 `review_board.html`，内置本机硬件画像、执行后端双模式一键切换、**CPU / GPU 多泳道实时动态甘特图**、文献对比表、通用指标历史表与本地保存服务（`serve-board`）。

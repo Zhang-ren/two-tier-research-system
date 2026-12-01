@@ -54,6 +54,8 @@ FAILOVER_PATTERNS = (
 TIMEOUT_PATTERNS = (
     "deadline_exceeded",
     "print_timeout",
+    "invalid model selection",
+    "not recognized as a known model",
 )
 
 

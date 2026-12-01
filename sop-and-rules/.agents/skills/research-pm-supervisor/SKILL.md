@@ -45,14 +45,18 @@ description: >-
 3. 系统将旧草案归档至 `revisions/`，针对用户的每条批注与问题逐条回应并更新阶段排期与甘特图，重新渲染 `review_board.html`。
 4. **重复 Stage B 直到用户明确表示“方案没问题，批准按此执行”。**
 
-### Stage C · 显式签字批准与执行模式确认（解锁硬审批门）
-1. **启动前必问**：向用户确认本次运行的**执行后端模式**（可在 `review_board.html` 顶部直接切换，也可在对话中指定）：
-   - `pure_agy`（开箱即用默认）：全链路纯 `agy`（含跨额度桶容灾），无需额外安装 `dsh`。
-   - `hybrid_dsh`（可选省额度模式，需本地已配置 `dsh`）：`T ≤ 5` 的 5 个非方向高频角色（`orthogonality-review`、`memory-logic-review`、`coder`、`reviewer`、`curator`）优先走 `dsh`、失败自动升级 `agy`；所有长程规划与方向控制（`survey`/`revise`/`build`/`repair`/`planner`/`analyst`/`research-query`/`literature-screen`）100% 锁定 `agy`。
+### Stage C · 显式签字批准与执行后端首次确认（解锁硬审批门）
+1. **实验最开始询问一次，后续不再重复询问**：
+   - 仅当本课题/工作区尚未确认执行后端（`backend_mode_confirmed = false`）时，在首次审批门前请用户从 4 种模式中选定一种（也可在 `review_board.html` 顶部直接点选）：
+     - `pure_agy`（开箱即用默认）：全链路纯 `agy`（含跨额度桶容灾），无需额外安装 `dsh` 或 `codex`。
+     - `hybrid_dsh`（混合降本，需本地已配置 `dsh`）：`T ≤ 5` 的 5 个非方向高频角色（`orthogonality-review`、`memory-logic-review`、`coder`、`reviewer`、`curator`）优先走 `dsh`、失败自动升级 `agy`；所有长程规划与方向控制 100% 锁定 `agy`。
+     - `hybrid_codex`（混合 Codex，需本地已安装 `codex` CLI）：上述 5 个非方向高频角色优先走 `codex exec --output-schema`、失败自动升级 `agy`；所有长程规划与方向控制 100% 锁定 `agy`。
+     - `pure_codex`（纯 Codex 执行）：全部 Tier-1 执行角色优先走 `codex` CLI，失败自动回退 `agy`。
+   - **持久化沿用原则**：一旦用户首次确认并完成 `approve`，系统自动将 `backend_mode_confirmed = true` 持久化到 `<workspace>/system_config.json`；**后续所有波次与新一轮迭代直接沿用该选择，不再重复询问用户，除非用户主动要求切换**。
 2. 所有模型链、阈值、并行模式与路径参数均统一读取/修改自 `meta-researcher/system_config.json`（批准后会固化一份到 `<workspace>/system_config.json`）。
-3. 收到用户明确批准指令与模式选择后运行：
+3. 收到用户明确批准指令与首次模式选择后运行：
    ```bash
-   $PY $META approve <workspace> --by user --mode <pure_agy|hybrid_dsh>
+   $PY $META approve <workspace> --by user --mode <pure_agy|hybrid_dsh|hybrid_codex|pure_codex>
    ```
 4. 生成带 SHA256 签名的 `approved_plan.json` 与 `<workspace>/system_config.json`，并将 `paradigm_queue.json` 严格锁定为用户批准的方向与优先级顺序。
 
