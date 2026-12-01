@@ -39,6 +39,11 @@ from config_loader import (
     resolve_dsh_roles,
     save_system_config,
 )
+from live_literature import (
+    collect_live_literature,
+    format_live_literature_for_prompt,
+    verify_survey_literature,
+)
 from model_router import DSH_DELEGATED_TIER1_ROLES, MODEL_CHAINS, run_agy_with_failover
 from review_board import render_review_board, serve_review_board
 
@@ -90,6 +95,11 @@ class LiteratureReference(Strict):
     benchmark_setting: str = Field(min_length=5, max_length=240)
     core_method: str = Field(min_length=15, max_length=800)
     relevance_and_risk_for_our_project: str = Field(min_length=15, max_length=800)
+    doi_or_url: str = Field(default="", max_length=300)
+    citations: int = Field(default=-1, ge=-1)
+    access_level: Literal["body_excerpt", "abstract_page", "metadata_only", "model_prior"] = "model_prior"
+    verified_by_live_search: bool = False
+    source_id: str = Field(default="", max_length=128)
 
 
 class ExecutionStage(Strict):
@@ -389,14 +399,29 @@ def require_approval(workspace: Path, paradigm_id: str | None = None, *, skip_ap
     return approval
 
 
-def cmd_survey(goal_path: Path, workspace: Path) -> dict:
-    """Stage A: Hardware probe + literature survey + candidate directions + interactive Gantt HTML board."""
-    verify_global_harness()
-    hw = probe_hardware(workspace)
+def cmd_survey(
+    goal_path: Path,
+    workspace: Path,
+    *,
+    offline: bool = False,
+    max_papers: int = 8,
+    lit_timeout: int = 45,
+) -> dict:
+    """Stage A: Hardware probe + live OpenAlex literature survey + candidate directions + Gantt HTML board."""
     goal = json.loads(goal_path.read_text(encoding="utf-8"))
+    verify_global_harness(goal)
+    hw = probe_hardware(workspace)
     history_path = workspace / "paradigm_history.json"
     history = json.loads(history_path.read_text()) if history_path.is_file() else []
     kb = load_shared_kb_summary(Path(goal["shared_memory_dir"]) if goal.get("shared_memory_dir") else None)
+    live_lit = collect_live_literature(
+        goal,
+        workspace,
+        offline=offline,
+        max_papers=max_papers,
+        timeout_seconds=lit_timeout,
+    )
+    live_lit_prompt = format_live_literature_for_prompt(live_lit)
 
     prompt = (
         "You are the Tier-2 Strategic Research Consultant & Hardware-Aware Experiment Planner of a Human-in-the-Loop "
@@ -404,21 +429,27 @@ def cmd_survey(goal_path: Path, workspace: Path) -> dict:
         "IMPORTANT: Your output will be rendered directly into an interactive Chinese/English HTML Review Board "
         "with a live CPU/GPU Gantt chart BEFORE any code is written or GPU experiment is run.\n"
         "Write clear, CONCISE, technically honest Chinese (keep each field to 2-4 crisp sentences; do NOT read files "
-        "or run shell commands — all needed project & hardware context is already provided below).\n"
+        "or run shell commands — all needed project, live literature, & hardware context is already provided below).\n"
         "Your job:\n"
-        "1. Survey 5 representative papers/methods in this research area.\n"
+        "1. Survey 5 representative papers/methods in this research area. GROUNDING RULE: When `live_literature_evidence.papers` "
+        "is non-empty, prioritize those real OpenAlex-retrieved papers FIRST, copying their exact `source_id`, `doi_or_url`, "
+        "`citations`, and `access_level` (with `verified_by_live_search: true`). For any classic benchmark not in "
+        "`live_literature_evidence.papers`, set `source_id: \"\"`, `doi_or_url: \"\"`, `citations: -1`, `access_level: \"model_prior\"`, "
+        "`verified_by_live_search: false` — NEVER invent URLs or citation counts.\n"
         "2. Diagnose prior empirical failures AND promising partial results in `completed_paradigm_history`.\n"
         "3. Formulate `hardware_scheduling_strategy`: explain how to maximally utilize the detected CPU threads, RAM, "
-        "and multiple GPUs (e.g., overlapping CPU optical-flow/feature extraction with dual-GPU training).\n"
-        "4. Propose 4 distinct, well-justified candidate directions. For EACH direction, break execution down into "
-        "2-4 concrete `execution_stages` (each specifying `stage_name`, `resource_type` in ['cpu','gpu','cpu+gpu'], "
-        "`estimated_minutes`, `can_overlap_with_other_paradigms`, and `detail`).\n"
+        "and multiple GPUs (e.g., overlapping CPU feature extraction with dual-GPU training).\n"
+        "4. Propose 4 distinct, well-justified candidate directions. CRITICAL: NEVER leave `execution_stages` empty! "
+        "For EACH direction, break execution down into 2-4 non-empty `execution_stages` (each specifying `stage_name`, "
+        "`resource_type` in ['cpu','gpu','cpu+gpu'], `estimated_minutes`, `can_overlap_with_other_paradigms`, and `detail`) "
+        "and 2-6 `tunable_axes`.\n"
         "5. Ask 3-4 sharp clarifying questions (`research_questions_for_user`).\n"
         "Set `agent_response_to_feedback` to \"\" for this initial draft.\n"
         "Return ONLY valid JSON matching the schema.\n\n"
         + json.dumps({
             "goal": goal,
             "detected_hardware": hw,
+            "live_literature_evidence": live_lit_prompt,
             "shared_kb_approved_lessons": kb,
             "completed_paradigm_history": history,
         }, ensure_ascii=False, indent=2)
@@ -427,6 +458,16 @@ def cmd_survey(goal_path: Path, workspace: Path) -> dict:
     draft = call_agy_structured(
         prompt, SurveyProposal, survey_dir, stage="survey", health_path=workspace / "model_health.json", timeout=420
     )
+    draft["literature_survey"] = verify_survey_literature(draft.get("literature_survey", []), live_lit)
+    draft["live_literature_meta"] = {
+        "status": live_lit.get("status"),
+        "provider": live_lit.get("provider"),
+        "queries": live_lit.get("queries", []),
+        "unique_hits": live_lit.get("unique_hits", 0),
+        "retrieved_count": live_lit.get("retrieved_count", 0),
+        "verified_refs_count": sum(1 for x in draft["literature_survey"] if x.get("verified_by_live_search")),
+        "errors": live_lit.get("errors", []),
+    }
     draft["created_at"] = time.time()
     draft["revision_number"] = 0
     draft["goal_file"] = str(goal_path.resolve())
@@ -435,7 +476,10 @@ def cmd_survey(goal_path: Path, workspace: Path) -> dict:
     if stale_app.is_file():
         stale_app.unlink()
     board_path = render_review_board(workspace)
-    print(f"SURVEY_READY draft={workspace / 'proposal_draft.json'} board={board_path}")
+    print(
+        f"SURVEY_READY draft={workspace / 'proposal_draft.json'} board={board_path} "
+        f"live_lit={live_lit.get('status')} verified_refs={draft['live_literature_meta']['verified_refs_count']}"
+    )
     return draft
 
 
@@ -489,6 +533,13 @@ def cmd_revise(goal_path: Path, workspace: Path, feedback_path: Path | None = No
     revised = call_agy_structured(
         prompt, SurveyProposal, rev_dir, stage="revise", health_path=workspace / "model_health.json", timeout=420
     )
+    live_lit_path = workspace / "live_literature.json"
+    live_lit = json.loads(live_lit_path.read_text(encoding="utf-8")) if live_lit_path.is_file() else {}
+    revised["literature_survey"] = verify_survey_literature(revised.get("literature_survey", []), live_lit)
+    if prev_draft.get("live_literature_meta"):
+        meta = dict(prev_draft["live_literature_meta"])
+        meta["verified_refs_count"] = sum(1 for x in revised["literature_survey"] if x.get("verified_by_live_search"))
+        revised["live_literature_meta"] = meta
     revised["created_at"] = time.time()
     revised["revision_number"] = rev_num + 1
     revised["goal_file"] = str(goal_path.resolve())
@@ -931,9 +982,12 @@ def main():
     parser = argparse.ArgumentParser(description="Human-in-the-Loop Two-Tier Autonomous Research System")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_survey = sub.add_parser("survey", help="Stage A: Hardware probe + literature survey + Gantt HTML board")
+    p_survey = sub.add_parser("survey", help="Stage A: Hardware probe + live OpenAlex literature survey + Gantt HTML board")
     p_survey.add_argument("goal", type=Path)
     p_survey.add_argument("workspace", type=Path)
+    p_survey.add_argument("--offline", action="store_true", help="Skip live OpenAlex/arXiv retrieval and use offline fallback")
+    p_survey.add_argument("--max-papers", type=int, default=8, help="Max unique live papers to fetch from OpenAlex (default: 8)")
+    p_survey.add_argument("--lit-timeout", type=int, default=45, help="Wall-clock timeout in seconds for live retrieval (default: 45)")
 
     p_render = sub.add_parser("render-board", help="Render interactive review_board.html from current workspace state")
     p_render.add_argument("workspace", type=Path)
@@ -982,7 +1036,13 @@ def main():
 
     args = parser.parse_args()
     if args.command == "survey":
-        cmd_survey(args.goal, args.workspace)
+        cmd_survey(
+            args.goal,
+            args.workspace,
+            offline=args.offline,
+            max_papers=args.max_papers,
+            lit_timeout=args.lit_timeout,
+        )
     elif args.command == "render-board":
         probe_hardware(args.workspace)
         p = render_review_board(args.workspace)

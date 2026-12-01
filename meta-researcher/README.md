@@ -29,7 +29,7 @@ META=meta-researcher/meta_research.py
 # 查看当前统一配置
 $PY $META show-config
 
-# Stage A：文献调研 + 硬件探测 + 动态甘特图 HTML 评审板（只读，不跑实验）
+# Stage A：实网 OpenAlex 文献调研 + 硬件探测 + 动态甘特图 HTML 评审板（只读，不跑实验；离线环境可加 --offline）
 $PY $META survey my_goal.json ./workspace_my_study
 
 # Stage B：本地起服务打开交互式评审板 / 多轮修订

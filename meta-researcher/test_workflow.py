@@ -196,6 +196,94 @@ def test_workflow_with_gantt_and_sop() -> None:
         assert "setBackendMode('pure_codex')" in board_html
         assert "setBackendMode('pure_agy')" in board_html
 
+        # 7. Tier-2 Live Literature Retrieval: query derivation, offline fallback, anti-hallucination verifier, & clickable HTML provenance
+        import live_literature as ll
+        qs_auto = ll.derive_literature_queries({
+            "project_title": "Conformal Prediction for Time-Series Forecasting",
+            "research_objective": "Improve coverage efficiency on non-stationary multivariate time series.",
+        })
+        assert len(qs_auto) >= 1 and "Conformal" in qs_auto[0]
+        qs_explicit = ll.derive_literature_queries({"literature_queries": ["conformal prediction time series"]})
+        assert qs_explicit == ["conformal prediction time series"]
+
+        off = ll.collect_live_literature({"literature_queries": ["conformal prediction"]}, ws, offline=True)
+        assert off["status"] == "offline_skipped"
+        assert (ws / "live_literature.json").is_file()
+
+        fake_live = {
+            "status": "live_ok",
+            "provider": "OpenAlex/pyalex + EvoSkills/fetch_paper",
+            "queries": ["conformal prediction time series"],
+            "unique_hits": 4,
+            "retrieved_count": 1,
+            "papers": [
+                {
+                    "source_id": "src-abc123",
+                    "title": "Adaptive Conformal Inference Under Distribution Shift",
+                    "year": 2021,
+                    "venue": "NeurIPS",
+                    "citations": 420,
+                    "doi": "https://doi.org/10.48550/arXiv.2106.00170",
+                    "url": "https://arxiv.org/abs/2106.00170",
+                    "access": "body_excerpt",
+                    "abstract": "Adaptive conformal inference maintains coverage under shift.",
+                    "body_excerpt": "Full text excerpt...",
+                }
+            ],
+        }
+        verified = ll.verify_survey_literature(
+            [
+                {
+                    "paper_title": "Adaptive Conformal Inference Under Distribution Shift",
+                    "venue_year": "NeurIPS 2021",
+                    "benchmark_setting": "Online shift",
+                    "core_method": "Online alpha updates maintain marginal coverage.",
+                    "relevance_and_risk_for_our_project": "Strong baseline for non-stationary shifts.",
+                    "doi_or_url": "https://hallucinated.example/wrong",
+                    "citations": 99999,
+                    "access_level": "body_excerpt",
+                    "verified_by_live_search": True,
+                    "source_id": "src-abc123",
+                },
+                {
+                    "paper_title": "Unverified Model Prior Paper",
+                    "venue_year": "ICML 2024",
+                    "benchmark_setting": "Synthetic",
+                    "core_method": "Hypothetical method from prior knowledge.",
+                    "relevance_and_risk_for_our_project": "Not grounded in live search.",
+                    "doi_or_url": "https://fake-link.example/paper",
+                    "citations": 123,
+                    "access_level": "body_excerpt",
+                    "verified_by_live_search": True,
+                    "source_id": "invented-id",
+                },
+            ],
+            fake_live,
+        )
+        assert verified[0]["verified_by_live_search"] is True
+        assert verified[0]["doi_or_url"] == "https://arxiv.org/abs/2106.00170"
+        assert verified[0]["citations"] == 420
+        assert verified[0]["access_level"] == "body_excerpt"
+        assert verified[1]["verified_by_live_search"] is False
+        assert verified[1]["doi_or_url"] == ""
+        assert verified[1]["citations"] == -1
+        assert verified[1]["access_level"] == "model_prior"
+
+        draft["literature_survey"] = verified
+        draft["live_literature_meta"] = {
+            "status": "live_ok",
+            "queries": ["conformal prediction time series"],
+            "unique_hits": 4,
+            "retrieved_count": 1,
+            "verified_refs_count": 1,
+        }
+        mr.atomic_json(ws / "proposal_draft.json", draft)
+        board2_html = render_review_board(ws).read_text(encoding="utf-8")
+        assert "https://arxiv.org/abs/2106.00170" in board2_html
+        assert "实网已验证" in board2_html
+        assert "模型先验" in board2_html
+        assert "https://fake-link.example/paper" not in board2_html
+
         print("ALL_UPGRADED_WORKFLOW_TESTS_PASSED")
 
 

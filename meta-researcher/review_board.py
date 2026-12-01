@@ -32,6 +32,7 @@ def render_review_board(workspace: Path) -> Path:
     history = _load_json(workspace / "paradigm_history.json", [])
     hardware = _load_json(workspace / "hardware_profile.json", {})
     model_health = _load_json(workspace / "model_health.json", {})
+    live_literature = _load_json(workspace / "live_literature.json", {})
     goal_file = proposal.get("goal_file")
     goal = _load_json(Path(goal_file), {}) if goal_file and Path(goal_file).is_file() else {}
     try:
@@ -58,6 +59,7 @@ def render_review_board(workspace: Path) -> Path:
         "backend_mode_confirmed": bool(_SYS_CFG.get("backend_mode_confirmed", False) or approval.get("backend_mode_confirmed", False)),
         "agy_protected_roles": list(_AGY_PROTECTED),
         "model_health": model_health,
+        "live_literature": live_literature,
         "proposal": proposal,
         "feedback": feedback,
         "approval": approval,
@@ -689,22 +691,63 @@ function renderAll() {{
 
   renderHardwareAndGantt();
 
-  // Literature Survey
+  // Literature Survey (with Live OpenAlex Verification & Clickable Provenance)
   const lit = (DATA.proposal && DATA.proposal.literature_survey) || [];
+  const liveMeta = (DATA.proposal && DATA.proposal.live_literature_meta) || DATA.live_literature || {{}};
+  const liveStatus = liveMeta.status || "";
+  const verifiedCount = lit.filter(x => x.verified_by_live_search).length;
+  let liveBanner = "";
+  if (liveStatus === "live_ok") {{
+    const qText = (liveMeta.queries || []).join(" | ");
+    liveBanner = `<div style="margin-bottom:10px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+      <span class="chip" style="border-color:#22c55e;color:#86efac;">🌐 OpenAlex 实网检索已启用</span>
+      <span class="chip">命中 ${{liveMeta.unique_hits ?? 0}} 篇 · 拉取 ${{liveMeta.retrieved_count ?? 0}} 篇 · 评审板已核验 ${{verifiedCount}}/${{lit.length}} 篇</span>
+      ${{qText ? `<span class="muted" style="font-size:12px;">检索词: ${{esc(qText)}}</span>` : ""}}
+    </div>`;
+  }} else if (liveStatus) {{
+    liveBanner = `<div style="margin-bottom:10px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+      <span class="chip" style="border-color:#f59e0b;color:#fcd34d;">📴 实网检索状态: ${{esc(liveStatus)}}（已优雅降级至模型先验与历史实证）</span>
+    </div>`;
+  }}
   if (lit.length === 0) {{
-    document.getElementById("lit-table-wrap").innerHTML = `<div class="muted">暂无论文调研记录。</div>`;
+    document.getElementById("lit-table-wrap").innerHTML = `${{liveBanner}}<div class="muted">暂无论文调研记录。</div>`;
   }} else {{
-    const rows = lit.map(item => `
+    const accessLabels = {{
+      body_excerpt: "全文正文",
+      abstract_page: "官方摘要页",
+      metadata_only: "元数据",
+      model_prior: "模型先验"
+    }};
+    const rows = lit.map(item => {{
+      const rawUrl = (item.doi_or_url || "").trim();
+      const safeUrl = rawUrl.toLowerCase().startsWith("https://") ? rawUrl : "";
+      const isVerified = Boolean(item.verified_by_live_search);
+      const titleHtml = (isVerified && safeUrl)
+        ? `<a href="${{esc(safeUrl)}}" target="_blank" rel="noopener noreferrer" style="color:var(--accent);text-decoration:none;font-weight:700;">${{esc(item.paper_title)}} ↗</a>`
+        : `<strong>${{esc(item.paper_title)}}</strong>`;
+      const badgeHtml = isVerified
+        ? `<span class="chip" style="border-color:#22c55e;color:#86efac;font-size:11px;padding:1px 7px;">✅ 实网已验证 · ${{esc(accessLabels[item.access_level] || item.access_level || "OpenAlex")}}</span>`
+        : `<span class="chip" style="border-color:#64748b;color:#cbd5e1;font-size:11px;padding:1px 7px;">🧠 模型先验 / 基准参考</span>`;
+      const citeHtml = (isVerified && typeof item.citations === "number" && item.citations >= 0)
+        ? `<span class="chip" style="font-size:11px;padding:1px 7px;">引用 ${{item.citations}}</span>`
+        : "";
+      return `
       <tr>
-        <td><strong>${{esc(item.paper_title)}}</strong><div class="muted">${{esc(item.venue_year)}}</div></td>
+        <td>
+          ${{titleHtml}}
+          <div class="muted">${{esc(item.venue_year)}}</div>
+          <div style="margin-top:4px;display:flex;flex-wrap:wrap;gap:4px;">${{badgeHtml}}${{citeHtml}}</div>
+        </td>
         <td>${{esc(item.benchmark_setting)}}</td>
         <td>${{esc(item.core_method)}}</td>
         <td>${{esc(item.relevance_and_risk_for_our_project)}}</td>
       </tr>
-    `).join("");
+    `;
+    }}).join("");
     document.getElementById("lit-table-wrap").innerHTML = `
+      ${{liveBanner}}
       <table>
-        <thead><tr><th>论文 / 年份</th><th>数据集与设定</th><th>核心做法</th><th>对本项目的启发与风险</th></tr></thead>
+        <thead><tr><th>论文 / 年份 / 溯源状态</th><th>数据集与设定</th><th>核心做法</th><th>对本项目的启发与风险</th></tr></thead>
         <tbody>${{rows}}</tbody>
       </table>
     `;
