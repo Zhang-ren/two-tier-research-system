@@ -27,23 +27,52 @@ def _load_json(path: Path, default: Any) -> Any:
     return default
 
 
-def render_review_board(workspace: Path) -> Path:
-    """Render `<workspace>/review_board.html` with live hardware profile & interactive Gantt chart."""
-    proposal = _load_json(workspace / "proposal_draft.json", {})
-    feedback = _load_json(workspace / "review_feedback.json", {})
-    approval = _load_json(workspace / "approved_plan.json", {})
+def _collect_live_status(workspace: Path) -> dict[str, Any]:
+    """Collect real-time running paradigm summaries, history, escalations, and model health."""
     history = _load_json(workspace / "paradigm_history.json", [])
-    hardware = _load_json(workspace / "hardware_profile.json", {})
     model_health = _load_json(workspace / "model_health.json", {})
-    live_literature = _load_json(workspace / "live_literature.json", {})
     escalations_by_paradigm: dict[str, dict[str, Any]] = {}
+    live_runs: list[dict[str, Any]] = []
     runs_dir = workspace / "runs"
     if runs_dir.is_dir():
-        for esc_path in sorted(runs_dir.glob("*/escalations.json")):
-            pid = esc_path.parent.name
-            esc_data = _load_json(esc_path, {})
-            if esc_data.get("escalations") or esc_data.get("quarantined_targets"):
-                escalations_by_paradigm[pid] = esc_data
+        for run_dir in sorted(p for p in runs_dir.iterdir() if p.is_dir()):
+            pid = run_dir.name
+            esc_path = run_dir / "escalations.json"
+            if esc_path.is_file():
+                esc_data = _load_json(esc_path, {})
+                if esc_data.get("escalations") or esc_data.get("quarantined_targets"):
+                    escalations_by_paradigm[pid] = esc_data
+            live_path = run_dir / "live_summary.json"
+            if live_path.is_file():
+                summary = _load_json(live_path, {})
+                if summary:
+                    live_runs.append({"paradigm_id": pid, **summary})
+            elif (run_dir / "state.json").is_file():
+                st = _load_json(run_dir / "state.json", {})
+                if st:
+                    live_runs.append({
+                        "paradigm_id": pid,
+                        "phase": st.get("phase", ""),
+                        "stop_reason": st.get("stop_reason"),
+                        "batch": st.get("batch", 0),
+                        "completed_batches": st.get("completed_batches", 0),
+                        "used": st.get("used", 0),
+                        "best_metrics": st.get("best_metrics") or {},
+                        "delta_vs_baseline": {},
+                        "active_tasks": [
+                            {
+                                "task_id": t.get("id", ""),
+                                "status": t.get("status", ""),
+                                "title": (t.get("hypothesis") or {}).get("title", ""),
+                                "change": (t.get("hypothesis") or {}).get("change", ""),
+                                "metrics": t.get("metrics") or {},
+                            }
+                            for t in (st.get("active_tasks") or [])
+                        ],
+                        "batch_timeline": [],
+                        "quarantined_targets": st.get("quarantined_targets") or [],
+                        "updated_at": "",
+                    })
     for h in history:
         pid = h.get("paradigm_id")
         if pid and pid not in escalations_by_paradigm and (h.get("escalations") or h.get("quarantined_targets")):
@@ -52,6 +81,27 @@ def render_review_board(workspace: Path) -> Path:
                 "unrecoverable_tech_failures": h.get("unrecoverable_tech_failures", 0),
                 "escalations": h.get("escalations", []),
             }
+    return {
+        "generated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+        "live_runs": live_runs,
+        "history": history,
+        "escalations_by_paradigm": escalations_by_paradigm,
+        "model_health": model_health,
+    }
+
+
+def render_review_board(workspace: Path) -> Path:
+    """Render `<workspace>/review_board.html` with live research cockpit, literature audit & interactive Gantt chart."""
+    proposal = _load_json(workspace / "proposal_draft.json", {})
+    feedback = _load_json(workspace / "review_feedback.json", {})
+    approval = _load_json(workspace / "approved_plan.json", {})
+    hardware = _load_json(workspace / "hardware_profile.json", {})
+    live_literature = _load_json(workspace / "live_literature.json", {})
+    live_status = _collect_live_status(workspace)
+    history = live_status["history"]
+    model_health = live_status["model_health"]
+    escalations_by_paradigm = live_status["escalations_by_paradigm"]
+    live_runs = live_status["live_runs"]
     goal_file = proposal.get("goal_file")
     goal = _load_json(Path(goal_file), {}) if goal_file and Path(goal_file).is_file() else {}
     try:
@@ -67,7 +117,7 @@ def render_review_board(workspace: Path) -> Path:
 
     payload = {
         "workspace": str(workspace.resolve()),
-        "generated_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+        "generated_at": live_status["generated_at"],
         "goal": goal,
         "hardware": hardware,
         "system_config": _SYS_CFG,
@@ -79,6 +129,7 @@ def render_review_board(workspace: Path) -> Path:
         "agy_protected_roles": list(_AGY_PROTECTED),
         "model_health": model_health,
         "live_literature": live_literature,
+        "live_runs": live_runs,
         "escalations_by_paradigm": escalations_by_paradigm,
         "proposal": proposal,
         "feedback": feedback,
@@ -444,6 +495,12 @@ def render_review_board(workspace: Path) -> Path:
   </header>
 
   <div class="section">
+    <h2>0. 科研进展总览 & 实时实验驾驶舱 <span id="live-poll-badge" class="chip" style="font-size:11px;margin-left:8px;vertical-align:middle;">静态快照</span></h2>
+    <div id="progress-hero-wrap" style="margin-bottom:14px;"></div>
+    <div id="live-cockpit-wrap"></div>
+  </div>
+
+  <div class="section">
     <h2>1. 本机硬件画像、模型容灾路由 & 实时交互式执行甘特图（随勾选/优先级即时重算）</h2>
     <div id="hw-kpis" class="grid-4" style="margin-bottom:14px;"></div>
     <div id="model-routing-box" class="info-box" style="margin-bottom:14px;"></div>
@@ -751,12 +808,18 @@ function renderAll() {{
       const citeHtml = (isVerified && typeof item.citations === "number" && item.citations >= 0)
         ? `<span class="chip" style="font-size:11px;padding:1px 7px;">引用 ${{item.citations}}</span>`
         : "";
+      const relScoreHtml = (typeof item.relevance_score === "number" && item.relevance_score >= 0)
+        ? `<span class="chip" style="border-color:#38bdf8;color:#7dd3fc;font-size:11px;padding:1px 7px;">相关度 ${{item.relevance_score}}/10</span>`
+        : "";
+      const subtopicHtml = item.subtopic
+        ? `<span class="chip" style="border-color:#a78bfa;color:#ddd6fe;font-size:11px;padding:1px 7px;">${{esc(item.subtopic)}}</span>`
+        : "";
       return `
       <tr>
         <td>
           ${{titleHtml}}
           <div class="muted">${{esc(item.venue_year)}}</div>
-          <div style="margin-top:4px;display:flex;flex-wrap:wrap;gap:4px;">${{badgeHtml}}${{citeHtml}}</div>
+          <div style="margin-top:4px;display:flex;flex-wrap:wrap;gap:4px;">${{badgeHtml}}${{relScoreHtml}}${{citeHtml}}${{subtopicHtml}}</div>
         </td>
         <td>${{esc(item.benchmark_setting)}}</td>
         <td>${{esc(item.core_method)}}</td>
@@ -764,14 +827,34 @@ function renderAll() {{
       </tr>
     `;
     }}).join("");
+    const rejectedPapers = (DATA.live_literature && DATA.live_literature.rejected_papers) || [];
+    const rejectedDrawer = rejectedPapers.length === 0 ? "" : `
+      <details style="margin-top:12px;padding:10px 14px;border-radius:10px;border:1px solid var(--border);background:var(--panel-2);">
+        <summary style="cursor:pointer;font-size:13px;color:var(--muted);font-weight:600;">
+          🗑️ 已自动淘汰的不相关候选论文（共 ${{rejectedPapers.length}} 篇，相关性 &lt; 7 分，已拦截未进入综述与方向引用）
+        </summary>
+        <ul class="compact" style="margin-top:8px;">
+          ${{rejectedPapers.map(rp => `
+            <li style="margin-bottom:4px;">
+              <strong>${{esc(rp.title)}}</strong> <span class="muted">(${{esc(rp.year || "-")}}, 相关度 ${{rp.relevance_score ?? 0}}/10)</span>
+              ${{rp.reason ? ` — <span style="color:#fca5a5;">${{esc(rp.reason)}}</span>` : ""}}
+            </li>
+          `).join("")}}
+        </ul>
+      </details>
+    `;
     document.getElementById("lit-table-wrap").innerHTML = `
       ${{liveBanner}}
       <table>
-        <thead><tr><th>论文 / 年份 / 溯源状态</th><th>数据集与设定</th><th>核心做法</th><th>对本项目的启发与风险</th></tr></thead>
+        <thead><tr><th>论文 / 年份 / 相关性审查</th><th>数据集与设定</th><th>核心做法</th><th>对本项目的启发与风险</th></tr></thead>
         <tbody>${{rows}}</tbody>
       </table>
+      ${{rejectedDrawer}}
     `;
   }}
+
+  // Progress Hero + Live Cockpit + History
+  renderLiveCockpit();
 
   // History & Technical Escalation Alerts
   const hist = DATA.history || [];
@@ -861,6 +944,12 @@ function renderAll() {{
           </div>
         </div>
         <div class="stage-flow">${{stages}}</div>
+        ${{(p.derived_from_conclusions && p.derived_from_conclusions.length) ? `
+          <div style="margin-bottom:10px;padding:8px 12px;border-radius:8px;border:1px solid rgba(56,189,248,0.35);background:rgba(56,189,248,0.08);font-size:13px;">
+            <strong style="color:#7dd3fc;">🔗 由前期实验结论推导而来：</strong>
+            <ul class="compact" style="margin-top:4px;">${{p.derived_from_conclusions.map(c => `<li>${{esc(c)}}</li>`).join("")}}</ul>
+          </div>
+        ` : ""}}
         <div class="kv-grid">
           <div class="kv"><div class="k">核心科学假设</div>${{esc(p.core_hypothesis)}}</div>
           <div class="kv"><div class="k">为何未落入已证伪陷阱 & 适配本项目小样本</div>${{esc(p.why_not_refuted)}} ${{p.why_suitable_for_this_dataset ? "<br/>" + esc(p.why_suitable_for_this_dataset) : ""}}</div>
@@ -1014,8 +1103,183 @@ function copyMarkdownSummary() {{
   }});
 }}
 
+function renderMetricSvgChart(points, metricName) {{
+  if (!points || points.length < 2) return "";
+  const w = 520, h = 110, pad = 26;
+  const vals = points.map(p => p.val);
+  const minV = Math.min(...vals), maxV = Math.max(...vals);
+  const span = (maxV - minV) || 1e-6;
+  const coords = points.map((p, i) => {{
+    const x = pad + (i / Math.max(1, points.length - 1)) * (w - pad * 2);
+    const y = h - pad - ((p.val - minV) / span) * (h - pad * 2);
+    return {{ ...p, x, y }};
+  }});
+  const poly = coords.map(c => `${{c.x.toFixed(1)}},${{c.y.toFixed(1)}}`).join(" ");
+  const dots = coords.map(c => `
+    <circle cx="${{c.x.toFixed(1)}}" cy="${{c.y.toFixed(1)}}" r="4" fill="#38bdf8">
+      <title>${{esc(c.label)}}: ${{metricName}}=${{c.val.toFixed(5)}}</title>
+    </circle>
+    <text x="${{c.x.toFixed(1)}}" y="${{(c.y - 8).toFixed(1)}}" text-anchor="middle" fill="#cbd5e1" font-size="10">${{c.val.toFixed(4)}}</text>
+  `).join("");
+  return `
+    <div style="margin-top:10px;padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:var(--panel-2);overflow-x:auto;">
+      <div style="font-size:12px;color:var(--muted);margin-bottom:4px;">📈 主指标演进曲线（${{esc(metricName)}}，悬停节点查看改动点）</div>
+      <svg viewBox="0 0 ${{w}} ${{h}}" style="width:100%;max-width:${{w}}px;height:auto;display:block;">
+        <polyline fill="none" stroke="#38bdf8" stroke-width="2" points="${{poly}}" />
+        ${{dots}}
+      </svg>
+    </div>
+  `;
+}}
+
+function renderLiveCockpit() {{
+  const pb = (DATA.proposal && DATA.proposal.progress_brief) || {{}};
+  const hist = DATA.history || [];
+  const runs = DATA.live_runs || [];
+  const hasBrief = Boolean(pb.what_improved || pb.how_it_improved || pb.why_it_worked || pb.key_dead_ends);
+
+  // Build SVG evolution points from history + active runs
+  let chartMetric = (hist[0] && hist[0].primary_metric) || (runs[0] && runs[0].primary_metric) || "score";
+  const points = [];
+  hist.forEach(h => {{
+    if (h.baseline_metrics && typeof h.baseline_metrics[chartMetric] === "number" && points.length === 0) {{
+      points.push({{ label: h.paradigm_id + " 基线", val: Number(h.baseline_metrics[chartMetric]) }});
+    }}
+    if (typeof h.frontier_best_primary === "number") {{
+      points.push({{ label: h.paradigm_id + (h.winning_change_summary ? " (" + h.winning_change_summary.slice(0, 40) + ")" : ""), val: Number(h.frontier_best_primary) }});
+    }}
+  }});
+  if (points.length < 2 && runs.length > 0) {{
+    const r0 = runs[0];
+    if (r0.baseline_metrics && typeof r0.baseline_metrics[chartMetric] === "number") {{
+      points.push({{ label: r0.paradigm_id + " 基线", val: Number(r0.baseline_metrics[chartMetric]) }});
+    }}
+    (r0.batch_timeline || []).forEach(b => {{
+      (b.tasks || []).forEach(t => {{
+        if (t.status === "succeeded" && t.metrics && typeof t.metrics[chartMetric] === "number") {{
+          points.push({{ label: `B${{b.batch}} ${{t.title}}`, val: Number(t.metrics[chartMetric]) }});
+        }}
+      }});
+    }});
+  }}
+  const chartHtml = renderMetricSvgChart(points, chartMetric);
+
+  const heroWrap = document.getElementById("progress-hero-wrap");
+  if (heroWrap) {{
+    if (hasBrief) {{
+      heroWrap.innerHTML = `
+        <div class="grid-3" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;">
+          <div class="info-box" style="border-color:rgba(34,197,94,0.45);"><h4 style="color:#86efac;">📈 提升了哪些（What）</h4><div>${{esc(pb.what_improved || "尚无对比基线")}}</div></div>
+          <div class="info-box" style="border-color:rgba(56,189,248,0.45);"><h4 style="color:#7dd3fc;">🛠️ 怎么提升的（How）</h4><div>${{esc(pb.how_it_improved || "尚无")}}</div></div>
+          <div class="info-box" style="border-color:rgba(167,139,250,0.45);"><h4 style="color:#ddd6fe;">🔬 为什么能提升（Why）</h4><div>${{esc(pb.why_it_worked || "尚无")}}</div></div>
+        </div>
+        ${{pb.key_dead_ends ? `<div class="info-box" style="margin-top:10px;border-color:rgba(245,158,11,0.45);"><h4 style="color:#fcd34d;">🚧 已证伪路线与避坑结论</h4><div>${{esc(pb.key_dead_ends)}}</div></div>` : ""}}
+        ${{chartHtml}}
+      `;
+    }} else if (chartHtml) {{
+      heroWrap.innerHTML = chartHtml;
+    }} else {{
+      heroWrap.innerHTML = `<div class="muted">首轮调研/执行开始后，此处将自动呈现“提升了哪些 / 怎么提升的 / 为什么有效”与主指标演进曲线。</div>`;
+    }}
+  }}
+
+  const cockpitWrap = document.getElementById("live-cockpit-wrap");
+  if (!cockpitWrap) return;
+  if (runs.length === 0) {{
+    cockpitWrap.innerHTML = `<div class="muted">当前尚无运行中或已落盘小实验记录的范式。执行开始后此处将实时显示每个 Batch 的小实验状态、改动点、指标 Δ 与推导结论。</div>`;
+    return;
+  }}
+  cockpitWrap.innerHTML = runs.map(r => {{
+    const isRunning = !["complete", "stopped", "review"].includes(r.phase || "");
+    const pm = r.primary_metric || Object.keys(r.best_metrics || {{}})[0] || "score";
+    const bestVal = r.best_metrics && typeof r.best_metrics[pm] === "number" ? Number(r.best_metrics[pm]).toFixed(5) : "-";
+    const deltaVal = r.delta_vs_baseline && typeof r.delta_vs_baseline[pm] === "number" ? Number(r.delta_vs_baseline[pm]) : null;
+    const deltaChip = deltaVal === null ? "" : `<span class="chip" style="border-color:${{deltaVal >= 0 ? '#22c55e' : '#ef4444'}};color:${{deltaVal >= 0 ? '#86efac' : '#fca5a5'}};">Δ=${{deltaVal >= 0 ? '+' : ''}}${{deltaVal.toFixed(5)}}</span>`;
+    const activeHtml = (r.active_tasks && r.active_tasks.length && isRunning) ? `
+      <div style="margin-top:8px;">
+        <div style="font-size:12px;color:#7dd3fc;font-weight:600;margin-bottom:4px;">⚡ 当前正在执行的小实验（Batch ${{r.batch ?? 0}}）：</div>
+        <ul class="compact">
+          ${{r.active_tasks.map(t => `<li><code>${{esc(t.task_id)}}</code> <strong>[${{esc(t.status)}}]</strong> ${{esc(t.title)}} — <span class="muted">${{esc(t.change || "")}}</span></li>`).join("")}}
+        </ul>
+      </div>
+    ` : "";
+    const batchesHtml = (r.batch_timeline && r.batch_timeline.length) ? `
+      <details ${{isRunning ? "open" : ""}} style="margin-top:8px;">
+        <summary style="cursor:pointer;font-size:13px;color:var(--accent);font-weight:600;">
+          🔎 展开各小实验实测结论与下一步推导链（共 ${{r.batch_timeline.length}} 轮 Batch）
+        </summary>
+        ${{r.batch_timeline.map(b => `
+          <div style="margin-top:8px;padding:8px 10px;border-radius:8px;background:var(--panel);border:1px solid var(--border);">
+            <div style="font-weight:700;font-size:13px;">Batch ${{b.batch}} 结论：${{esc(b.summary || "已完成测量")}}</div>
+            ${{b.explanation ? `<div class="muted" style="margin-top:2px;">${{esc(b.explanation)}}</div>` : ""}}
+            <ul class="compact" style="margin-top:6px;">
+              ${{(b.tasks || []).map(t => {{
+                const td = t.delta_vs_baseline && typeof t.delta_vs_baseline[pm] === "number" ? Number(t.delta_vs_baseline[pm]) : null;
+                const tdHtml = td !== null
+                  ? `<strong style="color:${{td >= 0 ? '#86efac' : '#fca5a5'}};">Δ=${{td >= 0 ? '+' : ''}}${{td.toFixed(5)}}</strong>`
+                  : `<span style="color:#fcd34d;">${{esc(t.status)}}</span>`;
+                return `<li style="margin-bottom:4px;">
+                  <code>${{esc(t.task_id)}}</code> (${{tdHtml}}) <strong>${{esc(t.what_changed || t.title)}}</strong>
+                  ${{t.why_it_worked_or_failed ? `<div class="muted">原因：${{esc(t.why_it_worked_or_failed)}}</div>` : ""}}
+                  ${{t.next_step_implication ? `<div style="color:#7dd3fc;font-size:12px;">➡️ 推导下一步：${{esc(t.next_step_implication)}}</div>` : ""}}
+                </li>`;
+              }}).join("")}}
+            </ul>
+            ${{(b.next_directions && b.next_directions.length) ? `<div style="margin-top:4px;font-size:12px;color:#93c5fd;">🧭 本轮推导出下一步方向：${{esc(b.next_directions.join("；"))}}</div>` : ""}}
+          </div>
+        `).join("")}}
+      </details>
+    ` : "";
+    return `
+      <div class="info-box" style="margin-bottom:10px;border-color:${{isRunning ? '#38bdf8' : 'var(--border)'}};">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+          <div>
+            <strong>${{isRunning ? "🟢 运行中" : "📦 已落盘"}} · ${{esc(r.paradigm_id)}}</strong>
+            <span class="chip" style="margin-left:6px;font-size:11px;">phase=${{esc(r.phase || "-")}}</span>
+            <span class="chip" style="font-size:11px;">Batch ${{r.completed_batches ?? 0}}/${{r.max_batches ?? "-"}}</span>
+            <span class="chip" style="font-size:11px;">已测 ${{r.used ?? 0}}/${{r.max_experiments ?? "-"}}</span>
+          </div>
+          <div>
+            <strong>${{esc(pm)}}=${{bestVal}}</strong> ${{deltaChip}}
+            ${{r.updated_at ? `<span class="muted" style="margin-left:6px;font-size:11px;">更新 ${{esc(r.updated_at)}}</span>` : ""}}
+          </div>
+        </div>
+        ${{activeHtml}}
+        ${{batchesHtml}}
+      </div>
+    `;
+  }}).join("");
+}}
+
+function startLivePolling() {{
+  if (window.location.protocol !== "http:" && window.location.protocol !== "https:") return;
+  const badge = document.getElementById("live-poll-badge");
+  if (badge) {{
+    badge.textContent = "🟢 实时轮询中 (8s)";
+    badge.style.borderColor = "#22c55e";
+    badge.style.color = "#86efac";
+  }}
+  setInterval(async () => {{
+    try {{
+      const resp = await fetch("/api/live-status", {{ cache: "no-store" }});
+      if (!resp.ok) return;
+      const fresh = await resp.json();
+      DATA.live_runs = fresh.live_runs || [];
+      DATA.history = fresh.history || DATA.history || [];
+      DATA.escalations_by_paradigm = fresh.escalations_by_paradigm || DATA.escalations_by_paradigm || {{}};
+      DATA.model_health = fresh.model_health || DATA.model_health || {{}};
+      if (fresh.generated_at) {{
+        const gt = document.getElementById("gen-time");
+        if (gt) gt.textContent = fresh.generated_at;
+      }}
+      renderLiveCockpit();
+    }} catch (err) {{}}
+  }}, 8000);
+}}
+
 initState();
 renderAll();
+startLivePolling();
 </script>
 </body>
 </html>
@@ -1056,6 +1320,9 @@ def serve_review_board(workspace: Path, host: str = "127.0.0.1", port: int = 876
                     "feedback": _load_json(workspace / "review_feedback.json", {}),
                     "approval": _load_json(workspace / "approved_plan.json", {}),
                 })
+                return
+            if self.path == "/api/live-status":
+                self._send_json(200, _collect_live_status(workspace))
                 return
             self.send_response(404)
             self.end_headers()

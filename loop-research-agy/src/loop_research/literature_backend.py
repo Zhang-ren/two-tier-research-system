@@ -30,13 +30,78 @@ def _configure_pyalex() -> None:
 
 def _search_openalex(query: str, limit: int) -> list[dict]:
     _configure_pyalex()
-    works = Works().search(query).filter(is_retracted=False).get(per_page=limit)
+    works = Works().search(query).filter(is_retracted=False).get(per_page=max(1, min(50, int(limit))))
     records = []
     for work in works:
         record = dict(work)
         record["abstract_text"] = work["abstract"] if work.get("abstract_inverted_index") else ""
         records.append(record)
     return records
+
+
+def _snowball_openalex(seed_refs: list[str], limit: int) -> list[dict]:
+    """Use existing PyAlex/OpenAlex to fetch citing & referenced papers from user/top seed DOIs or arXiv IDs."""
+    _configure_pyalex()
+    records: list[dict] = []
+    seen_ids: set[str] = set()
+    per_seed = max(2, min(10, int(limit)))
+
+    def _append_work(work: dict) -> None:
+        wid = str(work.get("id") or work.get("doi") or "").strip().casefold()
+        if not wid or wid in seen_ids or work.get("is_retracted"):
+            return
+        seen_ids.add(wid)
+        rec = dict(work)
+        rec["abstract_text"] = work["abstract"] if work.get("abstract_inverted_index") else ""
+        records.append(rec)
+
+    for raw_ref in seed_refs[:4]:
+        ref = str(raw_ref or "").strip()
+        if not ref:
+            continue
+        seed_work = None
+        try:
+            # Resolve DOI or arXiv ID to OpenAlex work
+            m_arxiv = re.search(r"(\d{4}\.\d{4,5})(?:v\d+)?", ref)
+            m_doi = re.search(r"(10\.\d{4,9}/[^\s\"'<>]+)", ref)
+            if m_doi:
+                doi_url = "https://doi.org/" + m_doi.group(1).rstrip(".,);]")
+                hits = Works().filter(doi=doi_url).get(per_page=1)
+                seed_work = hits[0] if hits else None
+            elif m_arxiv:
+                arxiv_doi = f"https://doi.org/10.48550/arXiv.{m_arxiv.group(1)}"
+                hits = Works().filter(doi=arxiv_doi).get(per_page=1)
+                seed_work = hits[0] if hits else None
+            else:
+                hits = Works().search(ref).filter(is_retracted=False).get(per_page=1)
+                seed_work = hits[0] if hits else None
+        except Exception:
+            seed_work = None
+        if not seed_work:
+            continue
+        _append_work(seed_work)
+        oa_id = str(seed_work.get("id") or "").rsplit("/", 1)[-1]
+        if not oa_id:
+            continue
+        # Forward snowballing: top cited works citing this seed
+        try:
+            citing = Works().filter(cites=oa_id, is_retracted=False).sort(cited_by_count="desc").get(per_page=per_seed)
+            for w in citing:
+                _append_work(w)
+        except Exception:
+            pass
+        # Backward snowballing: top cited references of this seed
+        try:
+            ref_ids = [str(x).rsplit("/", 1)[-1] for x in (seed_work.get("referenced_works") or [])[:15] if x]
+            if ref_ids:
+                cited = Works().filter(openalex="|".join(ref_ids), is_retracted=False).sort(cited_by_count="desc").get(per_page=per_seed)
+                for w in cited:
+                    _append_work(w)
+        except Exception:
+            pass
+        if len(records) >= limit * 2:
+            break
+    return records[: max(limit, 1)]
 
 
 def _parse_arxiv_atom(xml_text: str) -> list[dict]:
@@ -87,26 +152,75 @@ def _parse_arxiv_atom(xml_text: str) -> list[dict]:
     return records
 
 
+_ARXIV_STOP = frozenset({
+    "the", "and", "for", "with", "from", "that", "this", "into", "over", "under",
+    "using", "based", "via", "towards", "toward", "method", "methods", "approach",
+    "model", "models", "data", "dataset", "study", "analysis",
+})
+
+
+def _build_arxiv_search_query(query: str, max_terms: int = 5) -> str:
+    """Build an AND-constrained ti:/abs: arXiv query so single generic words (e.g. 'fusion') never pull unrelated fields."""
+    raw_tokens = [
+        t for t in re.findall(r"[A-Za-z][A-Za-z0-9-]{1,}", query or "")
+        if t.casefold() not in _ARXIV_STOP
+    ]
+    seen: set[str] = set()
+    terms: list[str] = []
+    for tok in raw_tokens:
+        low = tok.casefold()
+        if low not in seen:
+            seen.add(low)
+            terms.append(tok)
+    if not terms:
+        return f"all:{quote_plus(query)}"
+    selected = terms[:max_terms]
+    clauses = [f"(ti:{quote_plus(t)}+OR+abs:{quote_plus(t)})" for t in selected]
+    return "+AND+".join(clauses)
+
+
 def _search_arxiv(query: str, limit: int) -> list[dict]:
-    url = (
-        "https://export.arxiv.org/api/query?"
-        f"search_query=all:{quote_plus(query)}&start=0&max_results={max(1, int(limit))}"
-        "&sortBy=relevance&sortOrder=descending"
-    )
-    with httpx.Client(timeout=20.0, follow_redirects=True, headers={"User-Agent": "two-tier-research-system/1.0"}) as client:
-        resp = client.get(url)
-        resp.raise_for_status()
-        return _parse_arxiv_atom(resp.text)
+    max_res = max(1, min(30, int(limit)))
+    headers = {"User-Agent": "two-tier-research-system/1.0"}
+    with httpx.Client(timeout=20.0, follow_redirects=True, headers=headers) as client:
+        for term_cap in (5, 3):
+            sq = _build_arxiv_search_query(query, max_terms=term_cap)
+            url = (
+                "https://export.arxiv.org/api/query?"
+                f"search_query={sq}&start=0&max_results={max_res}"
+                "&sortBy=relevance&sortOrder=descending"
+            )
+            resp = client.get(url)
+            resp.raise_for_status()
+            parsed = _parse_arxiv_atom(resp.text)
+            if parsed:
+                return parsed
+    return []
 
 
 def main():
     request = json.loads(sys.stdin.read())
-    query = request["query"]
+    mode = str(request.get("mode") or "search")
     limit = int(request.get("limit", 4))
     provider = "OpenAlex/pyalex"
     openalex_error = ""
     records: list[dict] = []
 
+    if mode == "snowball":
+        seed_refs = list(request.get("seed_refs") or [])
+        if seed_refs and os.environ.get("LOOP_LITERATURE_FORCE_ARXIV") != "1":
+            try:
+                records = _snowball_openalex(seed_refs, limit)
+                provider = "OpenAlex/pyalex (seed-snowball)"
+            except Exception as exc:
+                openalex_error = f"{type(exc).__name__}: {exc}"
+        payload = {"provider": provider, "records": records}
+        if openalex_error:
+            payload["openalex_fallback_reason"] = openalex_error
+        sys.stdout.write(json.dumps(payload, allow_nan=False))
+        return
+
+    query = request["query"]
     if os.environ.get("LOOP_LITERATURE_FORCE_ARXIV") != "1":
         try:
             records = _search_openalex(query, limit)

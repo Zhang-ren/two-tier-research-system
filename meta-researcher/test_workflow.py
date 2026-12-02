@@ -336,6 +336,153 @@ def test_workflow_with_gantt_and_sop() -> None:
         # Verify review_board renders generic goal_template.json fields (`research_objective` & `hard_constraints`)
         assert "Replace with Your Research Topic" in board2_html or "Describe your high-level scientific goal" in board2_html
 
+        # Verify literature relevance screening, high_level_goal query extraction, arXiv AND-clause builder,
+        # rejected-paper anti-pollution guard, live_summary cockpit & `brief` command!
+        from live_literature import (
+            collect_live_literature,
+            derive_literature_queries,
+            extract_seed_references,
+            sanitize_paradigm_references,
+            verify_survey_literature,
+        )
+        from loop_research.literature_backend import _build_arxiv_search_query
+        from review_board import _collect_live_status
+
+        legacy_goal = {
+            "project_key": "rppg-mer-track2-contact-physio-rgb-alignment-fusion",
+            "high_level_goal": (
+                "Evaluate multimodal physiological ECG PPG EEG alignment and fusion "
+                "for micro-expression spotting using arXiv:2611.27206v1 and DOI 10.1016/j.inffus.2025.103123."
+            ),
+        }
+        q_derived = derive_literature_queries(legacy_goal, max_queries=5)
+        assert q_derived and all("track2" not in q.lower() for q in q_derived), q_derived
+        assert any("micro-expression" in q.lower() or "physiological" in q.lower() for q in q_derived), q_derived
+        seeds = extract_seed_references(legacy_goal)
+        assert "arXiv:2611.27206" in seeds and "10.1016/j.inffus.2025.103123" in seeds, seeds
+
+        arxiv_sq = _build_arxiv_search_query("multimodal physiological alignment micro-expression spotting")
+        assert "+AND+" in arxiv_sq and "ti:" in arxiv_sq and "abs:" in arxiv_sq, arxiv_sq
+
+        # Mocked end-to-end screening gate: rejects nuclear fusion & immune system noise, keeps relevant papers!
+        import live_literature as ll_mod
+        orig_import = ll_mod._import_literature_radar
+
+        class _FakeEvidence:
+            def __init__(self, root):
+                self._items = {"s1": {"content": {"errors": []}}}
+            def get(self, k):
+                return self._items.get(k, {"content": {"errors": []}})
+
+        class _FakeRadar:
+            def __init__(self, root, ev):
+                self.calls = 0
+            def search_candidates(self, queries, *, per_query=8, max_candidates=32, seed_refs=None):
+                self.calls += 1
+                if self.calls == 1:
+                    cands = [
+                        {"candidate_id": "c-good-1", "identity": "id1", "search_id": "s1", "title": "Multimodal Micro-Expression Spotting with ECG", "year": 2025, "venue": "Information Fusion", "citations": 18, "doi": "https://doi.org/10.1016/j.inffus.2025.1", "url": "https://doi.org/10.1016/j.inffus.2025.1", "abstract": "Micro-expression spotting with ECG and optical flow.", "record": {"id": "id1", "title": "Multimodal Micro-Expression Spotting with ECG", "cited_by_count": 18}},
+                        {"candidate_id": "c-noise-1", "identity": "id2", "search_id": "s1", "title": "Challenges and opportunities for AI to help deliver fusion energy", "year": 2026, "venue": "arXiv", "citations": 0, "doi": "", "url": "https://arxiv.org/abs/2601.00001", "abstract": "Nuclear tokamak plasma control.", "record": {"id": "id2", "title": "Challenges and opportunities for AI to help deliver fusion energy", "cited_by_count": 0}},
+                        {"candidate_id": "c-noise-2", "identity": "id3", "search_id": "s1", "title": "Information Fusion in the Immune System", "year": 2010, "venue": "arXiv", "citations": 0, "doi": "", "url": "https://arxiv.org/abs/1001.00002", "abstract": "Biological T-cell immune signaling.", "record": {"id": "id3", "title": "Information Fusion in the Immune System", "cited_by_count": 0}},
+                    ]
+                else:
+                    cands = [
+                        {"candidate_id": "c-good-2", "identity": "id4", "search_id": "s1", "title": "Contrastive Alignment of PPG and Remote Photoplethysmography", "year": 2025, "venue": "CVPR", "citations": 25, "doi": "https://doi.org/10.1109/cvpr.2025.2", "url": "https://doi.org/10.1109/cvpr.2025.2", "abstract": "Self-supervised alignment between contact PPG and facial rPPG.", "record": {"id": "id4", "title": "Contrastive Alignment of PPG and Remote Photoplethysmography", "cited_by_count": 25}},
+                    ]
+                return {"searches": [{"evidence": "s1"}], "candidates": cands, "unique_hits": len(cands)}
+            def materialize_candidates(self, selected, *, fetch_fulltext_limit=8):
+                return [
+                    {
+                        "source_id": "sid-" + c["candidate_id"], "identity": c["identity"],
+                        "title": c["title"], "year": c["year"], "venue": c["venue"],
+                        "citations": c["citations"], "doi": c["doi"], "url": c["url"],
+                        "access": "abstract_page", "abstract": c["abstract"], "body_excerpt": "",
+                    }
+                    for c in selected
+                ]
+
+        ll_mod._import_literature_radar = lambda: (_FakeRadar, _FakeEvidence)
+        planner_feedbacks = []
+        try:
+            def _mock_planner(g, fb=None):
+                planner_feedbacks.append(fb)
+                if fb:
+                    return ["contrastive alignment PPG remote photoplethysmography"]
+                return ["multimodal micro-expression spotting ECG EEG"]
+
+            def _mock_screener(g, cands):
+                out = []
+                for c in cands:
+                    if "fusion energy" in c["title"].lower() or "immune" in c["title"].lower():
+                        out.append({"candidate_id": c["candidate_id"], "relevance_score": 1, "subtopic": "irrelevant", "keep": False, "reason": "Unrelated domain (nuclear/immunology)"})
+                    else:
+                        out.append({"candidate_id": c["candidate_id"], "relevance_score": 9, "subtopic": "Multimodal Alignment", "keep": True, "reason": "Directly aligned with task"})
+                return out
+
+            lit_ws = ws.parent / "ws_screen"
+            lit_res = collect_live_literature(
+                legacy_goal, lit_ws, offline=False, max_papers=10, min_relevant=2,
+                query_planner_fn=_mock_planner, screener_fn=_mock_screener,
+            )
+            assert lit_res["status"] == "live_ok"
+            assert lit_res["retrieved_count"] == 2
+            assert lit_res["rejected_count"] == 2
+            assert lit_res["refinement_rounds"] == 1
+            assert len(planner_feedbacks) == 2 and planner_feedbacks[1] is not None
+            kept_titles = {p["title"] for p in lit_res["papers"]}
+            assert "Multimodal Micro-Expression Spotting with ECG" in kept_titles
+            assert "Contrastive Alignment of PPG and Remote Photoplethysmography" in kept_titles
+            # Anti-pollution check: even if LLM sneaks rejected paper back into survey/paradigms, verifier strips it!
+            verified = verify_survey_literature([
+                {"paper_title": "Multimodal Micro-Expression Spotting with ECG", "source_id": "sid-c-good-1"},
+                {"paper_title": "Information Fusion in the Immune System", "source_id": ""},
+            ], lit_res)
+            assert len(verified) == 1 and verified[0]["relevance_score"] == 9
+            sanitized_p = sanitize_paradigm_references([{
+                "id": "p1",
+                "paper_references": ["Multimodal Micro-Expression Spotting with ECG", "Information Fusion in the Immune System (arXiv 2010)"],
+            }], lit_res)
+            assert sanitized_p[0]["paper_references"] == ["Multimodal Micro-Expression Spotting with ECG"]
+        finally:
+            ll_mod._import_literature_radar = orig_import
+
+        # Verify live_summary cockpit, Progress Hero (What/How/Why), SVG chart, rejected drawer, derived_from & `brief`!
+        (ws / "live_literature.json").write_text(json.dumps(lit_res, ensure_ascii=False), encoding="utf-8")
+        draft_cur = json.loads((ws / "proposal_draft.json").read_text(encoding="utf-8"))
+        draft_cur["progress_brief"] = {
+            "what_improved": "主指标从 0.35 提升至 0.42 (+0.07)。",
+            "how_it_improved": "引入多尺度特征与低容量正则融合。",
+            "why_it_worked": "小样本下抑制了高维过拟合。",
+            "key_dead_ends": "宽窗口搜索已证伪。",
+        }
+        draft_cur["paradigms"][0]["derived_from_conclusions"] = ["Batch 1 证明低容量融合显著降低方差 → 推导方向 A"]
+        (ws / "proposal_draft.json").write_text(json.dumps(draft_cur, ensure_ascii=False), encoding="utf-8")
+        run_live_dir = ws / "runs" / "dir_a"
+        run_live_dir.mkdir(parents=True, exist_ok=True)
+        (run_live_dir / "live_summary.json").write_text(json.dumps({
+            "project_id": "demo", "phase": "monitor", "batch": 1, "completed_batches": 1, "max_batches": 3,
+            "used": 2, "max_experiments": 9, "primary_metric": "f1", "primary_direction": "max",
+            "baseline_metrics": {"f1": 0.35}, "best_metrics": {"f1": 0.42}, "delta_vs_baseline": {"f1": 0.07},
+            "active_tasks": [{"task_id": "b1-t2", "status": "submitted", "title": "Tune C", "change": "C=0.05", "metrics": {}}],
+            "batch_timeline": [{
+                "batch": 1, "summary": "正则化显著提升验证集 F1", "explanation": "C=0.02 抑制过拟合",
+                "next_directions": ["测试多尺度特征融合"],
+                "tasks": [{"task_id": "b1-t1", "status": "succeeded", "title": "Tune C=0.02", "what_changed": "降低正则强度 C=0.02", "metrics": {"f1": 0.42}, "delta_vs_baseline": {"f1": 0.07}, "why_it_worked_or_failed": "小样本方差大幅下降", "next_step_implication": "固定 C=0.02 后叠加轻量特征"}],
+            }],
+            "updated_at": "2026-12-02 08:00:00",
+        }, ensure_ascii=False), encoding="utf-8")
+        live_st = _collect_live_status(ws)
+        assert len(live_st["live_runs"]) == 1 and live_st["live_runs"][0]["delta_vs_baseline"]["f1"] == 0.07
+        cockpit_html = render_review_board(ws).read_text(encoding="utf-8")
+        assert "科研进展总览 & 实时实验驾驶舱" in cockpit_html
+        assert "/api/live-status" in cockpit_html
+        assert "主指标从 0.35 提升至 0.42" in cockpit_html
+        assert "由前期实验结论推导而来" in cockpit_html
+        assert "已自动淘汰的不相关候选论文" in cockpit_html
+        assert "Information Fusion in the Immune System" in cockpit_html
+        brief_md = mr.cmd_brief(ws)
+        assert "主指标从 0.35 提升至 0.42" in brief_md and "dir_a" in brief_md
+
         print("ALL_UPGRADED_WORKFLOW_TESTS_PASSED")
 
 

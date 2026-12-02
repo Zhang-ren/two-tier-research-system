@@ -212,8 +212,109 @@ class LiteratureRadar:
         atomic(cache, canonical({"evidence": artifact}))
         return artifact
 
-    def search(self, queries: list[str], *, max_papers=8) -> dict:
-        searches = [self._search(query) for query in queries]
+    def _snowball(self, seed_refs: list[str], limit: int = 12) -> dict:
+        norm_seeds = [str(s).strip() for s in seed_refs if str(s).strip()][:4]
+        key = digest(canonical({"mode": "snowball", "seed_refs": norm_seeds, "limit": limit, "provider": "OpenAlex/pyalex"}))
+        path = self.root / "searches" / f"snowball-{key}.json"
+        if path.exists():
+            cached = json.loads(path.read_bytes())
+            self.evidence.verify_tree(cached["evidence"])
+            return {**cached, "cache_hit": True}
+        request = {"mode": "snowball", "seed_refs": norm_seeds, "limit": limit}
+        result = {"query": "seed_snowball:" + ",".join(norm_seeds), "provider": "OpenAlex/pyalex", "fetched": time.time(), "records": [], "errors": []}
+        try:
+            process = subprocess.run([sys.executable, "-m", "loop_research.literature_backend"], input=canonical(request),
+                                     capture_output=True, timeout=35, env=tool_environment(), check=False)
+            atomic(self.root / "logs" / f"snowball-{key}.stdout", process.stdout)
+            atomic(self.root / "logs" / f"snowball-{key}.stderr", process.stderr)
+            result["exit_code"] = process.returncode
+            if process.returncode == 0 and process.stdout:
+                parsed = json.loads(process.stdout)
+                result["records"] = parsed.get("records") or []
+                if parsed.get("provider"):
+                    result["provider"] = parsed["provider"]
+        except (subprocess.TimeoutExpired, ValueError, KeyError) as exc:
+            result["errors"].append(type(exc).__name__)
+        artifact = self.evidence.put("paper_search", result)
+        cached = {"query": result["query"], "evidence": artifact}
+        atomic(path, canonical(cached))
+        return {**cached, "cache_hit": False}
+
+    def search_candidates(self, queries: list[str], *, per_query: int = 8, max_candidates: int = 32,
+                          seed_refs: list[str] | None = None) -> dict:
+        """Fast metadata+abstract recall (with optional OpenAlex seed snowballing) BEFORE downloading full-text PDFs."""
+        searches = [self._search(query, limit=per_query) for query in queries]
+        if seed_refs:
+            searches.append(self._snowball(seed_refs, limit=max(8, per_query)))
+        records: dict[str, tuple[dict, str]] = {}
+        groups = [
+            [(record, search["evidence"]) for record in self.evidence.get(search["evidence"])["content"].get("records", [])]
+            for search in searches
+        ]
+        for row in zip_longest(*groups):
+            for pair in row:
+                if pair is None:
+                    continue
+                record, search_id = pair
+                identity = (record.get("doi") or record.get("id") or "").casefold().strip()
+                if identity and identity not in records and not record.get("is_retracted"):
+                    records[identity] = (record, search_id)
+        selected = list(records.values())[:max_candidates]
+        candidates: list[dict] = []
+        for record, search_id in selected:
+            identity = (record.get("doi") or record.get("id") or "").strip().casefold()
+            location = record.get("best_oa_location") or record.get("primary_location") or {}
+            locations = [location] + [item for item in record.get("locations", []) if item.get("is_oa")]
+            urls = [item.get("pdf_url") for item in locations] + [item.get("landing_page_url") for item in locations] + [record.get("doi")]
+            urls = list(dict.fromkeys(url for url in urls if url and public_url(url)))
+            candidates.append({
+                "candidate_id": digest(identity.encode())[:16],
+                "identity": identity,
+                "search_id": search_id,
+                "title": record.get("title") or "",
+                "year": record.get("publication_year"),
+                "venue": (location.get("source") or {}).get("display_name") or "",
+                "citations": int(record.get("cited_by_count") or 0),
+                "doi": record.get("doi") or "",
+                "url": urls[0] if urls else "",
+                "abstract": (record.get("abstract_text") or "")[:2500],
+                "record": record,
+            })
+        return {
+            "searches": searches,
+            "candidates": candidates,
+            "unique_hits": len(records),
+        }
+
+    def materialize_candidates(self, selected_candidates: list[dict], *, fetch_fulltext_limit: int = 8) -> list[dict]:
+        """Store surviving screened papers in the SHA256 Evidence store (fetching full text for top papers)."""
+        if not selected_candidates:
+            return []
+        to_read = selected_candidates[:fetch_fulltext_limit]
+        rest = selected_candidates[fetch_fulltext_limit:]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            read_ids = list(pool.map(lambda c: self._read(c["record"], c["search_id"]), to_read))
+        meta_ids: list[str] = []
+        for c in rest:
+            record = c["record"]
+            location = record.get("best_oa_location") or record.get("primary_location") or {}
+            source = {
+                "identity": c["identity"], "title": c["title"], "doi": record.get("doi"),
+                "year": record.get("publication_year"), "type": record.get("type"),
+                "authors": [a.get("author", {}).get("display_name") for a in record.get("authorships", [])[:12]],
+                "venue": (location.get("source") or {}).get("display_name"),
+                "retracted": False, "citations": int(record.get("cited_by_count") or 0),
+                "abstract": record.get("abstract_text") or "", "urls": [c["url"]] if c.get("url") else [],
+                "url": c.get("url") or None, "body_excerpt": "", "body_evidence": None,
+                "access": "abstract_page" if len(record.get("abstract_text") or "") >= 100 else "metadata_only",
+                "errors": [], "trust": "external_unverified", "metadata": record,
+            }
+            meta_ids.append(self.evidence.put("paper_source", source, [c["search_id"]]))
+        all_ids = read_ids + meta_ids
+        return self.cards(all_ids)
+
+    def search(self, queries: list[str], *, max_papers=8, per_query=4) -> dict:
+        searches = [self._search(query, limit=per_query) for query in queries]
         records = {}
         groups = [[(record, search["evidence"]) for record in self.evidence.get(search["evidence"])["content"]["records"]]
                   for search in searches]

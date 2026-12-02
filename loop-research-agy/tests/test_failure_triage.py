@@ -546,3 +546,11 @@ def test_converge_analyst_retry_curate_skip_and_memory_batch_analysis(tmp_path: 
     # Curate failure skips gracefully instead of crashing an already-converged batch!
     s_after = engine.tick()
     assert s_after.phase == s_ok.after_curation
+    # Verify Tier-1 engine automatically wrote live_summary.json with exact delta & batch timeline
+    live_path = engine.root / "live_summary.json"
+    assert live_path.is_file()
+    live_doc = json.loads(live_path.read_text(encoding="utf-8"))
+    assert live_doc["used"] == 1
+    assert len(live_doc["batch_timeline"]) == 1
+    assert live_doc["batch_timeline"][0]["summary"] == "Batch analyzed"
+    assert "accuracy" in live_doc["delta_vs_baseline"]

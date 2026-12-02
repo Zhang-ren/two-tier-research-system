@@ -274,6 +274,13 @@ class StructuralReview(StrictModel):
     findings: list[str]
 
 
+class BranchConclusion(StrictModel):
+    task_id: str = Field(min_length=1, max_length=120)
+    what_changed: str = Field(min_length=4, max_length=500)
+    why_it_worked_or_failed: str = Field(min_length=4, max_length=800)
+    next_step_implication: str = Field(min_length=4, max_length=500)
+
+
 class Analysis(StrictModel):
     summary: str
     evidence_ids: list[str]
@@ -284,6 +291,7 @@ class Analysis(StrictModel):
     # The controller, not this field, determines whether thresholds were reached.
     metric_tradeoffs: str
     research_questions: list[str] = Field(default_factory=list, max_length=4)
+    branch_conclusions: list[BranchConclusion] = Field(default_factory=list, max_length=12)
 
 
 class BatchAccounting(StrictModel):

@@ -50,6 +50,7 @@ from config_loader import (
 from live_literature import (
     collect_live_literature,
     format_live_literature_for_prompt,
+    sanitize_paradigm_references,
     verify_survey_literature,
 )
 from model_router import DSH_DELEGATED_TIER1_ROLES, MODEL_CHAINS, run_agy_with_failover
@@ -135,6 +136,8 @@ class LiteratureReference(Strict):
     access_level: Literal["body_excerpt", "abstract_page", "metadata_only", "model_prior"] = "model_prior"
     verified_by_live_search: bool = False
     source_id: str = Field(default="", max_length=128)
+    relevance_score: int = Field(default=-1, ge=-1, le=10)
+    subtopic: str = Field(default="", max_length=120)
 
 
 class ExecutionStage(Strict):
@@ -149,7 +152,7 @@ class ParadigmProposal(Strict):
     id: str = Field(min_length=3, max_length=64, description="Short lowercase slug, e.g. strain_wavelet_ranker_v2")
     title: str = Field(min_length=8, max_length=200)
     paradigm_family: str = Field(min_length=4, max_length=120)
-    paper_references: list[str] = Field(min_length=1, max_length=6)
+    paper_references: list[str] = Field(min_length=1, max_length=8)
     core_hypothesis: str = Field(min_length=20, max_length=1500)
     why_not_refuted: str = Field(min_length=20, max_length=1500)
     why_suitable_for_this_dataset: str = Field(min_length=15, max_length=1000)
@@ -162,16 +165,37 @@ class ParadigmProposal(Strict):
     execution_stages: list[ExecutionStage] = Field(min_length=2, max_length=5)
     priority: int = Field(ge=1, le=100)
     agent_response_to_feedback: str = Field(default="", max_length=1200)
+    derived_from_conclusions: list[str] = Field(default_factory=list, max_length=6)
 
 
 class QueryPlan(Strict):
-    queries: list[str] = Field(min_length=1, max_length=3)
+    queries: list[str] = Field(min_length=2, max_length=5)
+
+
+class LiteratureScreenItem(Strict):
+    candidate_id: str = Field(min_length=4, max_length=64)
+    relevance_score: int = Field(ge=0, le=10)
+    subtopic: str = Field(default="", max_length=120)
+    keep: bool
+    reason: str = Field(min_length=5, max_length=400)
+
+
+class LiteratureScreenBatch(Strict):
+    decisions: list[LiteratureScreenItem] = Field(default_factory=list, max_length=64)
+
+
+class ProgressBrief(Strict):
+    what_improved: str = Field(default="", max_length=1500)
+    how_it_improved: str = Field(default="", max_length=1500)
+    why_it_worked: str = Field(default="", max_length=1500)
+    key_dead_ends: str = Field(default="", max_length=1500)
 
 
 class SurveyProposal(Strict):
+    progress_brief: ProgressBrief = Field(default_factory=ProgressBrief)
     diagnosis_of_past_failures: str = Field(min_length=20, max_length=3000)
     hardware_scheduling_strategy: str = Field(min_length=20, max_length=1500)
-    literature_survey: list[LiteratureReference] = Field(min_length=4, max_length=8)
+    literature_survey: list[LiteratureReference] = Field(min_length=4, max_length=15)
     paradigms: list[ParadigmProposal] = Field(min_length=3, max_length=8)
     research_questions_for_user: list[str] = Field(min_length=2, max_length=5)
 
@@ -459,38 +483,80 @@ def cmd_survey(
     workspace: Path,
     *,
     offline: bool = False,
-    max_papers: int = 8,
-    lit_timeout: int = 45,
+    max_papers: int = 14,
+    lit_timeout: int = 90,
 ) -> dict:
-    """Stage A: Hardware probe + live OpenAlex literature survey + candidate directions + Gantt HTML board."""
+    """Stage A: Hardware probe + multi-perspective live literature survey & relevance gate -> HTML Review Board."""
     goal = json.loads(goal_path.read_text(encoding="utf-8"))
     verify_global_harness(goal)
     hw = probe_hardware(workspace)
     history_path = workspace / "paradigm_history.json"
     history = json.loads(history_path.read_text()) if history_path.is_file() else []
     kb = load_shared_kb_summary(Path(goal["shared_memory_dir"]) if goal.get("shared_memory_dir") else None)
-    def _plan_english_queries(g: dict) -> list[str]:
+
+    def _plan_english_queries(g: dict, feedback: str | None = None) -> list[str]:
         q_prompt = (
-            "Generate 2-3 concise English academic search queries (4-8 words each) for OpenAlex/arXiv "
-            "to survey state-of-the-art methods for the following research goal (which may be written in Chinese or English). "
-            "Focus strictly on general scientific method terms, never private filenames. Return ONLY valid JSON.\n\n"
+            "Generate 4-5 orthogonal, domain-exact English academic search queries (3-6 standard scientific terms each) "
+            "for OpenAlex/arXiv to thoroughly survey relevant methods for the research goal below. "
+            "Cover distinct technical subtopics (e.g., primary task/benchmark, representation/alignment, fusion/architecture, "
+            "and small-sample/causal robustness). "
+            "STRICT RULES: NEVER include private project slugs, track numbers (track2/p1/phase4), local filenames, "
+            "or ambiguous single words alone. Return ONLY valid JSON.\n\n"
             + json.dumps({
                 "project_title": g.get("project_title") or g.get("title") or "",
-                "research_objective": g.get("research_objective") or g.get("high_level_goal") or "",
-                "known_refuted_approaches": g.get("known_refuted_approaches", [])[:6],
+                "research_objective": (g.get("research_objective") or g.get("high_level_goal") or g.get("objective") or "")[:3000],
+                "known_refuted_approaches": (g.get("known_refuted_approaches") or g.get("historically_refuted_paradigms") or [])[:6],
+                "refinement_feedback": feedback or "",
             }, ensure_ascii=False, indent=2)
         )
-        q_dir = workspace / "surveys" / f"queries-{int(time.time())}"
+        q_dir = workspace / "surveys" / f"queries-{int(time.time())}-{uuid.uuid4().hex[:6]}"
         res = call_agy_structured(
             q_prompt,
             QueryPlan,
             q_dir,
             stage="survey",
             health_path=workspace / "model_health.json",
-            timeout=60,
+            timeout=90,
             workspace=workspace,
         )
         return list(res.get("queries") or [])
+
+    def _screen_candidates(g: dict, candidates: list[dict]) -> list[dict]:
+        compact = [
+            {
+                "candidate_id": c["candidate_id"],
+                "title": c.get("title", ""),
+                "year": c.get("year"),
+                "venue": c.get("venue", ""),
+                "citations": c.get("citations", 0),
+                "abstract": (c.get("abstract") or "")[:900],
+            }
+            for c in candidates
+        ]
+        s_prompt = (
+            "You are a strict peer-review Literature Relevance Screener. Score EVERY candidate paper from 0 to 10 "
+            "on direct technical relevance to the research objective below:\n"
+            "- 8-10: Directly studies the target task, core modalities, or directly transferable alignment/fusion method.\n"
+            "- 7: Clearly transferable methodological tool/architecture with genuine scientific relevance.\n"
+            "- 0-6: Unrelated domain (e.g. nuclear fusion, immunology, unrelated medical imaging/NLP/IR fusion) or superficial keyword collision -> MUST set keep=false!\n"
+            "Be ruthless: rejecting irrelevant papers is far better than polluting the survey. "
+            "Return one decision per candidate_id in JSON.\n\n"
+            + json.dumps({
+                "research_objective": (g.get("research_objective") or g.get("high_level_goal") or g.get("objective") or "")[:2500],
+                "candidates": compact,
+            }, ensure_ascii=False, indent=2)
+        )
+        s_dir = workspace / "surveys" / f"screen-{int(time.time())}-{uuid.uuid4().hex[:6]}"
+        res = call_agy_structured(
+            s_prompt,
+            LiteratureScreenBatch,
+            s_dir,
+            stage="survey",
+            health_path=workspace / "model_health.json",
+            timeout=150,
+            workspace=workspace,
+        )
+        return list(res.get("decisions") or [])
 
     live_lit = collect_live_literature(
         goal,
@@ -499,6 +565,7 @@ def cmd_survey(
         max_papers=max_papers,
         timeout_seconds=lit_timeout,
         query_planner_fn=_plan_english_queries,
+        screener_fn=_screen_candidates,
     )
     live_lit_prompt = format_live_literature_for_prompt(live_lit)
 
@@ -506,23 +573,29 @@ def cmd_survey(
         "You are the Tier-2 Strategic Research Consultant & Hardware-Aware Experiment Planner of a Human-in-the-Loop "
         "Two-Tier Autonomous Research System.\n"
         "IMPORTANT: Your output will be rendered directly into an interactive Chinese/English HTML Review Board "
-        "with a live CPU/GPU Gantt chart BEFORE any code is written or GPU experiment is run.\n"
+        "with a live Progress Dashboard & CPU/GPU Gantt chart BEFORE any code is written or GPU experiment is run.\n"
         "Write clear, CONCISE, technically honest Chinese (keep each field to 2-4 crisp sentences; do NOT read files "
-        "or run shell commands — all needed project, live literature, & hardware context is already provided below).\n"
+        "or run shell commands — all needed project, screened literature, & hardware context is already provided below).\n"
         "Your job:\n"
-        "1. Survey 5 representative papers/methods in this research area. GROUNDING RULE: When `live_literature_evidence.papers` "
-        "is non-empty, prioritize those real OpenAlex-retrieved papers FIRST, copying their exact `source_id`, `doi_or_url`, "
-        "`citations`, and `access_level` (with `verified_by_live_search: true`). For any classic benchmark not in "
-        "`live_literature_evidence.papers`, set `source_id: \"\"`, `doi_or_url: \"\"`, `citations: -1`, `access_level: \"model_prior\"`, "
-        "`verified_by_live_search: false` — NEVER invent URLs or citation counts.\n"
-        "2. Diagnose prior empirical failures AND promising partial results in `completed_paradigm_history`.\n"
-        "3. Formulate `hardware_scheduling_strategy`: explain how to maximally utilize the detected CPU threads, RAM, "
-        "and multiple GPUs (e.g., overlapping CPU feature extraction with dual-GPU training).\n"
-        "4. Propose 4 distinct, well-justified candidate directions. CRITICAL: NEVER leave `execution_stages` empty! "
-        "For EACH direction, break execution down into 2-4 non-empty `execution_stages` (each specifying `stage_name`, "
-        "`resource_type` in ['cpu','gpu','cpu+gpu'], `estimated_minutes`, `can_overlap_with_other_paradigms`, and `detail`) "
-        "and 2-6 `tunable_axes`.\n"
-        "5. Ask 3-4 sharp clarifying questions (`research_questions_for_user`).\n"
+        "1. Fill `progress_brief` for the human researcher so they can grasp our current standing in 10 seconds:\n"
+        "   - `what_improved`: concrete metric gains so far from initial baseline to current best (or initial baseline state if Round 0);\n"
+        "   - `how_it_improved`: which concrete methods/changes drove those gains;\n"
+        "   - `why_it_worked`: empirical mechanism explanation grounded in actual measurements;\n"
+        "   - `key_dead_ends`: refuted directions and pitfalls to avoid.\n"
+        "2. Survey 8-12 representative, HIGH-RELEVANCE papers/methods grouped across technical subtopics (`subtopic`). "
+        "STRICT GROUNDING & RELEVANCE RULE: Prioritize papers in `live_literature_evidence.papers` (all pre-screened with relevance >= 7), "
+        "copying their exact `source_id`, `doi_or_url`, `citations`, `relevance_score`, and `access_level` (`verified_by_live_search: true`). "
+        "You may also include user-specified anchor papers from `goal.reference_paper` or classic domain benchmarks with "
+        "`source_id: \"\"`, `doi_or_url: \"\"`, `citations: -1`, `access_level: \"model_prior\"`, `verified_by_live_search: false` — "
+        "NEVER invent URLs/citations and NEVER include off-topic papers.\n"
+        "3. Diagnose prior empirical failures AND promising partial results in `completed_paradigm_history`.\n"
+        "4. Formulate `hardware_scheduling_strategy`: explain how to maximally utilize the detected CPU threads, RAM, "
+        "and multiple GPUs.\n"
+        "5. Propose 4 distinct, well-justified candidate directions. For EACH direction:\n"
+        "   - Fill `derived_from_conclusions`: 1-3 crisp bullets stating WHICH prior empirical conclusion/bottleneck directly motivated this direction;\n"
+        "   - Cite ONLY genuinely relevant papers in `paper_references`;\n"
+        "   - NEVER leave `execution_stages` empty (2-4 stages) and list 2-6 `tunable_axes`.\n"
+        "6. Ask 3-4 sharp clarifying questions (`research_questions_for_user`).\n"
         "Set `agent_response_to_feedback` to \"\" for this initial draft.\n"
         "Return ONLY valid JSON matching the schema.\n\n"
         + json.dumps({
@@ -538,12 +611,17 @@ def cmd_survey(
         prompt, SurveyProposal, survey_dir, stage="survey", health_path=workspace / "model_health.json", timeout=420, workspace=workspace
     )
     draft["literature_survey"] = verify_survey_literature(draft.get("literature_survey", []), live_lit)
+    draft["paradigms"] = sanitize_paradigm_references(draft.get("paradigms", []), live_lit)
     draft["live_literature_meta"] = {
         "status": live_lit.get("status"),
         "provider": live_lit.get("provider"),
         "queries": live_lit.get("queries", []),
+        "seed_refs": live_lit.get("seed_refs", []),
         "unique_hits": live_lit.get("unique_hits", 0),
+        "screened_count": live_lit.get("screened_count", 0),
         "retrieved_count": live_lit.get("retrieved_count", 0),
+        "rejected_count": live_lit.get("rejected_count", 0),
+        "refinement_rounds": live_lit.get("refinement_rounds", 0),
         "verified_refs_count": sum(1 for x in draft["literature_survey"] if x.get("verified_by_live_search")),
         "errors": live_lit.get("errors", []),
     }
@@ -557,7 +635,8 @@ def cmd_survey(
     board_path = render_review_board(workspace)
     print(
         f"SURVEY_READY draft={workspace / 'proposal_draft.json'} board={board_path} "
-        f"live_lit={live_lit.get('status')} verified_refs={draft['live_literature_meta']['verified_refs_count']}"
+        f"live_lit={live_lit.get('status')} verified_refs={draft['live_literature_meta']['verified_refs_count']} "
+        f"rejected_noise={draft['live_literature_meta']['rejected_count']}"
     )
     return draft
 
@@ -970,6 +1049,26 @@ def cmd_execute(
     else:
         verdict = "promising" if frontier_vals else "falsified"
 
+    live_summary_path = run_dir / "live_summary.json"
+    live_summary = json.loads(live_summary_path.read_text(encoding="utf-8")) if live_summary_path.is_file() else {}
+    batch_timeline = list(live_summary.get("batch_timeline") or [])
+    baseline_metrics = dict(live_summary.get("baseline_metrics") or {})
+    delta_vs_baseline = dict(live_summary.get("delta_vs_baseline") or {})
+    last_batch = batch_timeline[-1] if batch_timeline else {}
+    mechanism_takeaway = str(last_batch.get("explanation") or last_batch.get("summary") or "")[:800]
+    derived_next_directions = list(last_batch.get("next_directions") or [])[:6]
+    winning_change_summary = ""
+    for b_item in reversed(batch_timeline):
+        for t_item in (b_item.get("tasks") or []):
+            if t_item.get("status") == "succeeded" and (t_item.get("delta_vs_baseline") or {}).get(primary_metric, 0):
+                d_val = t_item["delta_vs_baseline"][primary_metric]
+                is_gain = (d_val < 0) if direction.startswith("min") else (d_val > 0)
+                if is_gain:
+                    winning_change_summary = str(t_item.get("what_changed") or t_item.get("change") or t_item.get("title") or "")[:400]
+                    break
+        if winning_change_summary:
+            break
+
     record = {
         "paradigm_id": paradigm_id,
         "run_dir": str(run_dir),
@@ -980,7 +1079,13 @@ def cmd_execute(
         "used": state["used"],
         "primary_metric": primary_metric,
         "frontier_best_primary": best_primary,
+        "baseline_metrics": baseline_metrics,
         "best_metrics": best_metrics,
+        "delta_vs_baseline": delta_vs_baseline,
+        "winning_change_summary": winning_change_summary,
+        "mechanism_takeaway": mechanism_takeaway,
+        "derived_next_directions": derived_next_directions,
+        "batch_timeline": batch_timeline,
         "frontier_size": len(state.get("frontier", [])),
         "graph_nodes": len(graph.get("nodes", {})),
         "auto_refuted_targets": state.get("auto_refuted_targets", []),
@@ -1107,6 +1212,90 @@ def cmd_status(workspace: Path) -> None:
     }, ensure_ascii=False, indent=2))
 
 
+def cmd_brief(workspace: Path) -> str:
+    """Compile an instant, grounded human-readable Markdown progress & conclusion brief."""
+    draft = json.loads((workspace / "proposal_draft.json").read_text(encoding="utf-8")) if (workspace / "proposal_draft.json").is_file() else {}
+    history = json.loads((workspace / "paradigm_history.json").read_text(encoding="utf-8")) if (workspace / "paradigm_history.json").is_file() else []
+    live_runs: list[dict] = []
+    runs_dir = workspace / "runs"
+    if runs_dir.is_dir():
+        for lp in sorted(runs_dir.glob("*/live_summary.json")):
+            try:
+                live_runs.append({"paradigm_id": lp.parent.name, **json.loads(lp.read_text(encoding="utf-8"))})
+            except Exception:
+                continue
+
+    lines: list[str] = [f"# 科研进展与实验结论简报 · {workspace.name}", ""]
+    pb = draft.get("progress_brief") or {}
+    if any(pb.get(k) for k in ("what_improved", "how_it_improved", "why_it_worked", "key_dead_ends")):
+        lines += [
+            "## 1. 当前总体进展（What / How / Why）",
+            f"- **提升了哪些**：{pb.get('what_improved') or '尚无历史对比'}",
+            f"- **怎么提升的**：{pb.get('how_it_improved') or '尚无'}",
+            f"- **为什么有效**：{pb.get('why_it_worked') or '尚无'}",
+            f"- **已证伪/避坑**：{pb.get('key_dead_ends') or '尚无'}",
+            "",
+        ]
+
+    active_runs = [r for r in live_runs if r.get("phase") not in {"complete", "stopped", "review"}]
+    if active_runs:
+        lines.append("## 2. 当前正在运行的实验")
+        for r in active_runs:
+            pm = r.get("primary_metric") or "score"
+            best_v = (r.get("best_metrics") or {}).get(pm)
+            delta_v = (r.get("delta_vs_baseline") or {}).get(pm)
+            delta_s = f" (Δ={delta_v:+.5f})" if isinstance(delta_v, (int, float)) else ""
+            lines.append(
+                f"- **{r['paradigm_id']}** | phase=`{r.get('phase')}` | Batch {r.get('batch', 0)} "
+                f"| 已测 `{r.get('used', 0)}/{r.get('max_experiments', '?')}` | 最优 `{pm}={best_v}`{delta_s}"
+            )
+            for t in (r.get("active_tasks") or []):
+                lines.append(f"  - 小实验 `{t.get('task_id')}` [{t.get('status')}]: {t.get('title')} — 改动: {t.get('change', '')[:120]}")
+        lines.append("")
+
+    if history or live_runs:
+        lines.append("## 3. 历史范式与小实验结论链")
+        seen_pids: set[str] = set()
+        for h in history:
+            pid = h.get("paradigm_id", "")
+            seen_pids.add(pid)
+            pm = h.get("primary_metric") or "score"
+            bv = h.get("frontier_best_primary")
+            dv = (h.get("delta_vs_baseline") or {}).get(pm)
+            ds = f" (Δ={dv:+.5f})" if isinstance(dv, (int, float)) else ""
+            lines.append(f"### {pid} (`{h.get('verdict')}`, `{pm}={bv}`{ds})")
+            if h.get("winning_change_summary"):
+                lines.append(f"- **关键有效改动**：{h['winning_change_summary']}")
+            if h.get("mechanism_takeaway"):
+                lines.append(f"- **实测结论与原因**：{h['mechanism_takeaway']}")
+            for b in (h.get("batch_timeline") or []):
+                lines.append(f"- **Batch {b.get('batch')}**：{b.get('summary') or ''}")
+                for t in (b.get("tasks") or []):
+                    td = (t.get("delta_vs_baseline") or {}).get(pm)
+                    tds = f"Δ={td:+.5f}" if isinstance(td, (int, float)) else t.get("status", "")
+                    why = t.get("why_it_worked_or_failed") or t.get("error") or ""
+                    nxt = t.get("next_step_implication") or ""
+                    lines.append(
+                        f"  - `{t.get('task_id')}` ({t.get('status')}, {tds}): {t.get('what_changed') or t.get('title')}"
+                        + (f" → 原因: {why[:160]}" if why else "")
+                        + (f" → 推导下一步: {nxt[:120]}" if nxt else "")
+                    )
+            if h.get("derived_next_directions"):
+                lines.append("- **由此推导出的下一步方向**：" + "；".join(h["derived_next_directions"][:3]))
+            lines.append("")
+
+    if draft.get("paradigms"):
+        lines.append("## 4. 下一轮候选方向及其推导依据")
+        for p in draft["paradigms"]:
+            deriv = "；".join(p.get("derived_from_conclusions") or [])
+            lines.append(f"- **P{p.get('priority')} · {p.get('title')}** (`{p.get('id')}`)" + (f" — 推导自：{deriv}" if deriv else ""))
+        lines.append("")
+
+    md = "\n".join(lines).strip() + "\n"
+    print(md)
+    return md
+
+
 def main():
     parser = argparse.ArgumentParser(description="Human-in-the-Loop Two-Tier Autonomous Research System")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1115,8 +1304,8 @@ def main():
     p_survey.add_argument("goal", type=Path)
     p_survey.add_argument("workspace", type=Path)
     p_survey.add_argument("--offline", action="store_true", help="Skip live OpenAlex/arXiv retrieval and use offline fallback")
-    p_survey.add_argument("--max-papers", type=int, default=8, help="Max unique live papers to fetch from OpenAlex (default: 8)")
-    p_survey.add_argument("--lit-timeout", type=int, default=45, help="Wall-clock timeout in seconds for live retrieval (default: 45)")
+    p_survey.add_argument("--max-papers", type=int, default=14, help="Max screened high-relevance live papers (default: 14)")
+    p_survey.add_argument("--lit-timeout", type=int, default=90, help="Wall-clock timeout in seconds for live retrieval + screening (default: 90)")
 
     p_render = sub.add_parser("render-board", help="Render interactive review_board.html from current workspace state")
     p_render.add_argument("workspace", type=Path)
@@ -1160,6 +1349,9 @@ def main():
     p_status = sub.add_parser("status", help="Inspect hardware, workflow stage, approval, and history")
     p_status.add_argument("workspace", type=Path)
 
+    p_brief = sub.add_parser("brief", help="Print a concise human-readable Markdown brief of progress, sub-experiment conclusions, and next directions")
+    p_brief.add_argument("workspace", type=Path)
+
     p_cfg = sub.add_parser("show-config", help="Print resolved unified system_config.json")
     p_cfg.add_argument("workspace", type=Path, nargs="?", default=None)
 
@@ -1191,6 +1383,8 @@ def main():
         cmd_auto(args.goal, args.workspace, args.max_paradigms, backend_mode=args.mode, skip_approval=args.skip_approval)
     elif args.command == "status":
         cmd_status(args.workspace)
+    elif args.command == "brief":
+        cmd_brief(args.workspace)
     elif args.command == "show-config":
         print(json.dumps(load_system_config(args.workspace), ensure_ascii=False, indent=2))
 
