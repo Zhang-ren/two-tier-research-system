@@ -166,6 +166,9 @@ class ParadigmProposal(Strict):
     priority: int = Field(ge=1, le=100)
     agent_response_to_feedback: str = Field(default="", max_length=1200)
     derived_from_conclusions: list[str] = Field(default_factory=list, max_length=6)
+    workflow_tier: Literal["fast_verify", "targeted_tune", "full_explore"] = "full_explore"
+    workflow_tier_rationale: str = Field(default="", max_length=400)
+    depends_on: list[str] = Field(default_factory=list, max_length=6)
 
 
 class QueryPlan(Strict):
@@ -593,6 +596,10 @@ def cmd_survey(
         "and multiple GPUs.\n"
         "5. Propose 4 distinct, well-justified candidate directions. For EACH direction:\n"
         "   - Fill `derived_from_conclusions`: 1-3 crisp bullets stating WHICH prior empirical conclusion/bottleneck directly motivated this direction;\n"
+        "   - Judge and set `workflow_tier` (`fast_verify` for clear ablation/audit/calibration/reproduction checks; "
+        "`targeted_tune` for well-defined architecture/hyperparameter refinement; `full_explore` for novel architectures "
+        "or high-uncertainty exploration) and explain your choice in 1 sentence in `workflow_tier_rationale`;\n"
+        "   - Set `depends_on` to any upstream paradigm IDs in this proposal that must finish first (empty list if independent);\n"
         "   - Cite ONLY genuinely relevant papers in `paper_references`;\n"
         "   - NEVER leave `execution_stages` empty (2-4 stages) and list 2-6 `tunable_axes`.\n"
         "6. Ask 3-4 sharp clarifying questions (`research_questions_for_user`).\n"
@@ -925,12 +932,57 @@ def cmd_repair_build(workspace: Path, paradigm_id: str, stderr_text: str, *, tim
         raise RuntimeError(f"Builder self-repair failed on {actual_model} for {paradigm_id}: {proc.stderr[:500]}")
 
 
+VALID_WORKFLOW_TIERS = ("auto", "fast_verify", "targeted_tune", "full_explore")
+
+
+def route_paradigm_workflow_tier(
+    workspace: Path,
+    paradigm_id: str,
+    cfg: dict,
+    override: str | None = None,
+) -> tuple[str, dict]:
+    """LLM-driven Workflow Router (zero keyword hacks): CLI override -> LLM/user-assigned paradigm tier -> safe fallback."""
+    router_cfg = cfg.get("workflow_router", {})
+    tiers = router_cfg.get("tiers", {})
+    if not router_cfg.get("enabled", True):
+        return "full_explore", tiers.get("full_explore", {})
+
+    explicit_override = (override or "").strip().lower()
+    if explicit_override in {"fast_verify", "targeted_tune", "full_explore"}:
+        return explicit_override, tiers.get(explicit_override, {})
+
+    meta: dict = {}
+    for qfile in (workspace / "paradigm_queue.json", workspace / "proposal_draft.json"):
+        if qfile.is_file():
+            try:
+                qdata = json.loads(qfile.read_text(encoding="utf-8"))
+                meta = next((p for p in qdata.get("paradigms", []) if p.get("id") == paradigm_id), {})
+                if meta:
+                    break
+            except Exception:
+                meta = {}
+
+    assigned = str(meta.get("workflow_tier") or "").strip().lower()
+    if assigned in {"fast_verify", "targeted_tune", "full_explore"}:
+        return assigned, tiers.get(assigned, {})
+
+    default_tier = str(router_cfg.get("default_tier") or "auto").strip().lower()
+    if default_tier in {"fast_verify", "targeted_tune", "full_explore"}:
+        return default_tier, tiers.get(default_tier, {})
+
+    fallback = str(router_cfg.get("fallback_tier") or "full_explore").strip().lower()
+    if fallback not in {"fast_verify", "targeted_tune", "full_explore"}:
+        fallback = "full_explore"
+    return fallback, tiers.get(fallback, {})
+
+
 def cmd_execute(
     workspace: Path,
     paradigm_id: str,
     *,
     gpu_index: int | None = None,
     backend_mode: str | None = None,
+    workflow_tier: str | None = None,
     skip_approval: bool = False,
 ) -> dict:
     approval = require_approval(workspace, paradigm_id, skip_approval=skip_approval)
@@ -941,6 +993,7 @@ def cmd_execute(
     dsh_roles = resolve_dsh_roles(cfg, active_mode)
     codex_roles = resolve_codex_roles(cfg, active_mode)
     codex_cfg = cfg.get("codex_settings", {})
+    eff_tier, tier_cfg = route_paradigm_workflow_tier(workspace, paradigm_id, cfg, override=workflow_tier)
 
     repo_dir = (workspace / "paradigms" / paradigm_id).resolve()
     spec_path = repo_dir / "study_spec.json"
@@ -956,6 +1009,18 @@ def cmd_execute(
     env["LOOP_AGY_HEALTH_FILE"] = str((workspace / "model_health.json").resolve())
     env["LOOP_PARADIGM_CACHE_DIR"] = str(paradigm_cache_dir)
     env["LOOP_SHARED_CACHE_DIR"] = str(shared_cache_dir)
+    env["LOOP_WORKFLOW_TIER"] = eff_tier
+    env["LOOP_WORKFLOW_AUTO_ESCALATE"] = "1" if cfg.get("workflow_router", {}).get("auto_escalate_on_stagnation", True) else "0"
+    if tier_cfg.get("max_batches"):
+        env["LOOP_MAX_BATCHES_OVERRIDE"] = str(int(tier_cfg["max_batches"]))
+    for cfg_key, env_key in (
+        ("skip_orthogonality_review", "LOOP_SKIP_ORTHOGONALITY_REVIEW"),
+        ("skip_independent_review", "LOOP_SKIP_INDEPENDENT_REVIEW"),
+        ("skip_progressive_research", "LOOP_SKIP_PROGRESSIVE_RESEARCH"),
+        ("skip_curation_llm", "LOOP_SKIP_CURATION_LLM"),
+    ):
+        if cfg_key in tier_cfg:
+            env[env_key] = "1" if tier_cfg[cfg_key] else "0"
     env["LOOP_DSH_ROLES"] = ",".join(dsh_roles)
     dsh_bin_raw = str(cfg["dsh_settings"].get("dsh_binary") or "").strip()
     dsh_env_raw = str(cfg["dsh_settings"].get("dsh_env_file") or "").strip()
@@ -971,7 +1036,8 @@ def cmd_execute(
     if gpu_index is not None:
         env["CUDA_VISIBLE_DEVICES"] = str(gpu_index)
     print(
-        f"=== EXECUTING {paradigm_id} | mode={active_mode} | GPU={gpu_index} "
+        f"=== EXECUTING {paradigm_id} | tier={eff_tier} (max_b={env.get('LOOP_MAX_BATCHES_OVERRIDE', 'spec')}) "
+        f"| mode={active_mode} | GPU={gpu_index} "
         f"| cache={paradigm_cache_dir} "
         f"| agy_chain={' -> '.join(tier1_chain)} "
         f"| dsh_roles={env['LOOP_DSH_ROLES'] or '<disabled>'} "
@@ -1073,6 +1139,7 @@ def cmd_execute(
         "paradigm_id": paradigm_id,
         "run_dir": str(run_dir),
         "gpu_index": gpu_index,
+        "workflow_tier": eff_tier,
         "phase": state["phase"],
         "stop_reason": state.get("stop_reason"),
         "completed_batches": state["completed_batches"],
@@ -1113,6 +1180,7 @@ def cmd_auto(
     max_paradigms: int,
     *,
     backend_mode: str | None = None,
+    workflow_tier: str | None = None,
     skip_approval: bool = False,
 ) -> None:
     approval = require_approval(workspace, skip_approval=skip_approval)
@@ -1135,55 +1203,115 @@ def cmd_auto(
         return
 
     parallel_mode = approval.get("parallel_mode") or cfg["scheduling"]["parallel_mode"]
+    overlap_build = bool(cfg.get("scheduling", {}).get("overlap_build_and_execute", True))
     gpu_count = max(1, hw.get("gpu_count", 1))
     use_parallel = (parallel_mode == "parallel_dual_gpu" and gpu_count >= 2 and len(candidates) >= 2)
 
+    def _is_built(pid: str) -> bool:
+        d = workspace / "paradigms" / pid
+        return (d / ".git").is_dir() and (d / "study_spec.json").is_file()
+
+    def _ensure_built(pid: str) -> None:
+        if not _is_built(pid):
+            cmd_build(workspace, pid, goal_path, skip_approval=skip_approval)
+
     if use_parallel:
         print(
-            f"=== HARDWARE-AWARE PARALLEL SCHEDULER: {gpu_count} GPUs | mode={active_mode} ===",
+            f"=== HARDWARE-AWARE PARALLEL SCHEDULER: {gpu_count} GPUs | mode={active_mode} "
+            f"| overlap_build={overlap_build} | router={workflow_tier or cfg.get('workflow_router', {}).get('default_tier', 'auto')} ===",
             flush=True,
         )
-        for chosen in candidates:
-            existing_repo = workspace / "paradigms" / chosen["id"]
-            if not ((existing_repo / ".git").is_dir() and (existing_repo / "study_spec.json").is_file()):
-                cmd_build(workspace, chosen["id"], goal_path, skip_approval=skip_approval)
-        for wave_start in range(0, len(candidates), gpu_count):
-            wave = candidates[wave_start:wave_start + gpu_count]
-            wave_goal_met: str | None = None
-            wave_errors: list[tuple[str, Exception]] = []
-            with ThreadPoolExecutor(max_workers=len(wave)) as pool:
-                futs = {
-                    pool.submit(
-                        cmd_execute, workspace, p["id"], gpu_index=idx, backend_mode=active_mode, skip_approval=skip_approval
-                    ): p
-                    for idx, p in enumerate(wave)
-                }
-                for fut in as_completed(futs):
-                    p = futs[fut]
-                    try:
-                        res = fut.result()
-                    except Exception as exc:
-                        wave_errors.append((p["id"], exc))
-                        print(f"=== PARADIGM {p['id']} FAILED WITH EXCEPTION: {exc} (continuing sibling GPU(s)) ===", flush=True)
-                        continue
-                    if res["verdict"] == "goal_met":
-                        wave_goal_met = res["paradigm_id"]
-                        print(f"=== GOAL MET BY PARADIGM {wave_goal_met} (waiting cleanly for in-flight sibling GPU(s) to finish wave) ===", flush=True)
-            if wave_goal_met:
-                return
-            if wave_errors:
-                summary = "; ".join(f"{pid}: {exc}" for pid, exc in wave_errors)
-                raise RuntimeError(f"One or more parallel paradigms failed in wave: {summary}")
+        completed_ids = set(done_ids)
+        remaining = list(candidates)
+        build_pool = ThreadPoolExecutor(max_workers=1) if overlap_build else None
+        build_futs: dict[str, object] = {}
+        try:
+            if not overlap_build:
+                for chosen in candidates:
+                    _ensure_built(chosen["id"])
+            else:
+                # Submit each unbuilt paradigm as its OWN future on the single-worker build pool so
+                # Wave 1 starts as soon as Wave 1 paradigms finish building while Wave 2+ builds in background!
+                ordered_ready = [p for p in remaining if set(p.get("depends_on") or []) <= completed_ids]
+                ordered_rest = [p for p in remaining if p not in ordered_ready]
+                build_order = ordered_ready + ordered_rest
+                if build_order:
+                    _ensure_built(build_order[0]["id"])
+                for p in build_order[1:]:
+                    if not _is_built(p["id"]) and build_pool is not None:
+                        build_futs[p["id"]] = build_pool.submit(_ensure_built, p["id"])
+
+            while remaining:
+                ready = [p for p in remaining if set(p.get("depends_on") or []) <= completed_ids]
+                if not ready:
+                    ready = [remaining[0]]
+                wave = ready[:gpu_count]
+                for p in wave:
+                    pid = p["id"]
+                    if pid in build_futs:
+                        build_futs.pop(pid).result()
+                    if not _is_built(pid):
+                        _ensure_built(pid)
+
+                wave_goal_met: str | None = None
+                wave_errors: list[tuple[str, Exception]] = []
+                with ThreadPoolExecutor(max_workers=len(wave)) as pool:
+                    futs = {
+                        pool.submit(
+                            cmd_execute,
+                            workspace,
+                            p["id"],
+                            gpu_index=idx,
+                            backend_mode=active_mode,
+                            workflow_tier=workflow_tier,
+                            skip_approval=skip_approval,
+                        ): p
+                        for idx, p in enumerate(wave)
+                    }
+                    for fut in as_completed(futs):
+                        p = futs[fut]
+                        try:
+                            res = fut.result()
+                        except Exception as exc:
+                            wave_errors.append((p["id"], exc))
+                            print(f"=== PARADIGM {p['id']} FAILED WITH EXCEPTION: {exc} (continuing sibling GPU(s)) ===", flush=True)
+                            continue
+                        completed_ids.add(p["id"])
+                        if res["verdict"] == "goal_met":
+                            wave_goal_met = res["paradigm_id"]
+                            print(f"=== GOAL MET BY PARADIGM {wave_goal_met} (waiting cleanly for in-flight sibling GPU(s) to finish wave) ===", flush=True)
+                wave_ids = {p["id"] for p in wave}
+                remaining = [p for p in remaining if p["id"] not in wave_ids]
+                if wave_goal_met:
+                    return
+                if wave_errors:
+                    summary = "; ".join(f"{pid}: {exc}" for pid, exc in wave_errors)
+                    raise RuntimeError(f"One or more parallel paradigms failed in wave: {summary}")
+        finally:
+            if build_pool is not None:
+                build_pool.shutdown(wait=False, cancel_futures=True)
         return
 
-    for chosen in candidates:
+    completed_ids = set(done_ids)
+    remaining = list(candidates)
+    while remaining:
+        ready = [p for p in remaining if set(p.get("depends_on") or []) <= completed_ids]
+        chosen = ready[0] if ready else remaining[0]
+        remaining.remove(chosen)
         print(f"=== TIER-2 EXECUTING APPROVED PARADIGM: {chosen['id']} ({chosen['title']}) | mode={active_mode} ===", flush=True)
-        existing_repo = workspace / "paradigms" / chosen["id"]
-        if not ((existing_repo / ".git").is_dir() and (existing_repo / "study_spec.json").is_file()):
-            cmd_build(workspace, chosen["id"], goal_path, skip_approval=skip_approval)
+        if _is_built(chosen["id"]):
+            print(f"=== REUSING BUILT PARADIGM REPO: {workspace / 'paradigms' / chosen['id']} ===", flush=True)
         else:
-            print(f"=== REUSING BUILT PARADIGM REPO: {existing_repo} ===", flush=True)
-        result = cmd_execute(workspace, chosen["id"], gpu_index=0, backend_mode=active_mode, skip_approval=skip_approval)
+            _ensure_built(chosen["id"])
+        result = cmd_execute(
+            workspace,
+            chosen["id"],
+            gpu_index=0,
+            backend_mode=active_mode,
+            workflow_tier=workflow_tier,
+            skip_approval=skip_approval,
+        )
+        completed_ids.add(chosen["id"])
         if result["verdict"] == "goal_met":
             print(f"=== GOAL MET BY PARADIGM {chosen['id']} ===", flush=True)
             return
@@ -1336,14 +1464,16 @@ def main():
     p_exec.add_argument("workspace", type=Path)
     p_exec.add_argument("paradigm_id")
     p_exec.add_argument("--gpu", type=int, default=None)
-    p_exec.add_argument("--mode", choices=VALID_BACKEND_MODES, default=None, help="hybrid_dsh or pure_agy")
+    p_exec.add_argument("--mode", choices=VALID_BACKEND_MODES, default=None, help="Override execution backend mode")
+    p_exec.add_argument("--workflow-tier", choices=VALID_WORKFLOW_TIERS, default=None, help="Override adaptive workflow tier")
     p_exec.add_argument("--skip-approval", action="store_true")
 
     p_auto = sub.add_parser("auto", help="Execute all user-approved paradigms with hardware-aware scheduling")
     p_auto.add_argument("goal", type=Path)
     p_auto.add_argument("workspace", type=Path)
     p_auto.add_argument("--max-paradigms", type=int, default=4)
-    p_auto.add_argument("--mode", choices=VALID_BACKEND_MODES, default=None, help="hybrid_dsh or pure_agy")
+    p_auto.add_argument("--mode", choices=VALID_BACKEND_MODES, default=None, help="Override execution backend mode")
+    p_auto.add_argument("--workflow-tier", choices=VALID_WORKFLOW_TIERS, default=None, help="Override adaptive workflow tier")
     p_auto.add_argument("--skip-approval", action="store_true")
 
     p_status = sub.add_parser("status", help="Inspect hardware, workflow stage, approval, and history")
@@ -1378,9 +1508,23 @@ def main():
     elif args.command == "build":
         cmd_build(args.workspace, args.paradigm_id, args.goal, skip_approval=args.skip_approval)
     elif args.command == "execute":
-        cmd_execute(args.workspace, args.paradigm_id, gpu_index=args.gpu, backend_mode=args.mode, skip_approval=args.skip_approval)
+        cmd_execute(
+            args.workspace,
+            args.paradigm_id,
+            gpu_index=args.gpu,
+            backend_mode=args.mode,
+            workflow_tier=args.workflow_tier,
+            skip_approval=args.skip_approval,
+        )
     elif args.command == "auto":
-        cmd_auto(args.goal, args.workspace, args.max_paradigms, backend_mode=args.mode, skip_approval=args.skip_approval)
+        cmd_auto(
+            args.goal,
+            args.workspace,
+            args.max_paradigms,
+            backend_mode=args.mode,
+            workflow_tier=args.workflow_tier,
+            skip_approval=args.skip_approval,
+        )
     elif args.command == "status":
         cmd_status(args.workspace)
     elif args.command == "brief":

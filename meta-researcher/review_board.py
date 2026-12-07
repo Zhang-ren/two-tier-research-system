@@ -930,7 +930,12 @@ function renderAll() {{
         <div class="card-header">
           <div>
             <div class="card-title">${{esc(p.title)}}</div>
-            <div class="card-meta">ID: <code>${{esc(p.id)}}</code> · 范式族：${{esc(p.paradigm_family)}} · 预计总耗时：${{esc(p.estimated_runtime || "见甘特图")}}</div>
+            <div class="card-meta">
+              ID: <code>${{esc(p.id)}}</code> · 范式族：${{esc(p.paradigm_family)}} · 预计总耗时：${{esc(p.estimated_runtime || "见甘特图")}}
+              ${{p.workflow_tier ? ` · <span class="chip" style="font-size:11px;padding:1px 7px;border-color:${{p.workflow_tier==='fast_verify'?'#22c55e':(p.workflow_tier==='targeted_tune'?'#38bdf8':'#a78bfa')}};">${{p.workflow_tier==='fast_verify'?'⚡ 极速验证 (fast_verify)':(p.workflow_tier==='targeted_tune'?'🎯 定向调优 (targeted_tune)':'🔬 完整探索 (full_explore)')}}</span>` : ""}}
+              ${{(p.depends_on && p.depends_on.length) ? ` · <span class="chip" style="font-size:11px;padding:1px 7px;border-color:#f59e0b;color:#fcd34d;">⏳ 依赖: ${{esc(p.depends_on.join(", "))}}</span>` : ""}}
+            </div>
+            ${{p.workflow_tier_rationale ? `<div class="muted" style="font-size:12px;margin-top:3px;">🧭 Agent 路由判定依据：${{esc(p.workflow_tier_rationale)}}</div>` : ""}}
           </div>
           <div class="controls">
             <label class="muted">优先级</label>

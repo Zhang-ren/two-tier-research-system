@@ -483,6 +483,78 @@ def test_workflow_with_gantt_and_sop() -> None:
         brief_md = mr.cmd_brief(ws)
         assert "主指标从 0.35 提升至 0.42" in brief_md and "dir_a" in brief_md
 
+        # Verify LLM-driven workflow_router (zero keyword hacks) + per-paradigm overlap_build_and_execute + depends_on DAG!
+        draft_cur["paradigms"][0]["workflow_tier"] = "targeted_tune"
+        draft_cur["paradigms"][0]["workflow_tier_rationale"] = "Well-defined regularization sweep on proven backbone."
+        draft_cur["paradigms"][0]["depends_on"] = ["upstream_p0"]
+        (ws / "proposal_draft.json").write_text(json.dumps(draft_cur, ensure_ascii=False), encoding="utf-8")
+        board_tier_html = render_review_board(ws).read_text(encoding="utf-8")
+        assert "targeted_tune" in board_tier_html and "Agent 路由判定依据" in board_tier_html and "upstream_p0" in board_tier_html
+
+        cfg_rt = mr.load_system_config(ws)
+        (ws / "paradigm_queue.json").write_text(json.dumps({
+            "paradigms": [
+                {"id": "p_llm_full", "title": "Novel fusion cache architecture", "workflow_tier": "full_explore", "priority": 1},
+                {"id": "p_llm_fast", "title": "Simple ablation check", "workflow_tier": "fast_verify", "priority": 2},
+                {"id": "p_legacy_no_tier", "title": "Legacy fusion cache task", "priority": 3},
+            ]
+        }), encoding="utf-8")
+        # Even though title has 'fusion' & 'cache', LLM-assigned `full_explore` is strictly respected (NO keyword hacks!)
+        t1, tc1 = mr.route_paradigm_workflow_tier(ws, "p_llm_full", cfg_rt)
+        assert t1 == "full_explore" and tc1.get("skip_curation_llm") is False
+        t2, tc2 = mr.route_paradigm_workflow_tier(ws, "p_llm_fast", cfg_rt)
+        assert t2 == "fast_verify" and tc2.get("skip_curation_llm") is True
+        # Legacy task without `workflow_tier` safely falls back to `full_explore` (NOT blind fast_verify!)
+        t3, _ = mr.route_paradigm_workflow_tier(ws, "p_legacy_no_tier", cfg_rt)
+        assert t3 == "full_explore"
+        # Explicit CLI override takes highest precedence
+        t4, _ = mr.route_paradigm_workflow_tier(ws, "p_llm_full", cfg_rt, override="targeted_tune")
+        assert t4 == "targeted_tune"
+
+        # Verify per-paradigm overlap_build_and_execute & depends_on DAG (Wave 1 starts BEFORE p3 finishes building!)
+        dag_ws = ws.parent / "ws_dag"
+        dag_ws.mkdir(parents=True, exist_ok=True)
+        (dag_ws / "approved_plan.json").write_text(json.dumps({
+            "approved": True, "approved_paradigm_ids": ["p1", "p2", "p3"],
+            "parallel_mode": "parallel_dual_gpu", "execution_backend_mode": "pure_agy",
+        }), encoding="utf-8")
+        (dag_ws / "paradigm_queue.json").write_text(json.dumps({
+            "paradigms": [
+                {"id": "p1", "title": "P1", "priority": 1, "depends_on": []},
+                {"id": "p2", "title": "P2", "priority": 2, "depends_on": []},
+                {"id": "p3", "title": "P3", "priority": 3, "depends_on": ["p1"]},
+            ]
+        }), encoding="utf-8")
+        import threading as _th
+        p3_release = _th.Event()
+        events_log = []
+        orig_probe, orig_build, orig_exec = mr.probe_hardware, mr.cmd_build, mr.cmd_execute
+        try:
+            mr.probe_hardware = lambda w=None: {"gpu_count": 2, "gpus": [{"index": 0}, {"index": 1}]}
+            def _fake_build(w, pid, gp, skip_approval=False):
+                events_log.append(f"build_start:{pid}")
+                if pid == "p3":
+                    # Block p3 build until p1 has ALREADY started executing! Proves Wave 1 does NOT block on p3!
+                    assert p3_release.wait(timeout=5.0), "Wave 1 deadlocked waiting for p3 build!"
+                repo = w / "paradigms" / pid
+                (repo / ".git").mkdir(parents=True, exist_ok=True)
+                (repo / "study_spec.json").write_text("{}", encoding="utf-8")
+                events_log.append(f"build_done:{pid}")
+                return repo
+            def _fake_exec(w, pid, *, gpu_index=None, backend_mode=None, workflow_tier=None, skip_approval=False):
+                events_log.append(f"exec_start:{pid}")
+                if pid == "p1":
+                    p3_release.set()
+                events_log.append(f"exec_done:{pid}")
+                return {"paradigm_id": pid, "verdict": "promising"}
+            mr.cmd_build = _fake_build
+            mr.cmd_execute = _fake_exec
+            mr.cmd_auto(ws / "goal.json", dag_ws, max_paradigms=4)
+        finally:
+            mr.probe_hardware, mr.cmd_build, mr.cmd_execute = orig_probe, orig_build, orig_exec
+        assert events_log.index("exec_start:p1") < events_log.index("build_done:p3"), events_log
+        assert events_log.index("exec_done:p1") < events_log.index("exec_start:p3"), events_log
+
         print("ALL_UPGRADED_WORKFLOW_TESTS_PASSED")
 
 

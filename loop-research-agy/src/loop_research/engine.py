@@ -623,7 +623,7 @@ class Research:
             self.update(reject_contract, "reject_plan:" + artifact)
             return
         parents = payload["source_ids"]
-        if len(plan.hypotheses) > 1:
+        if len(plan.hypotheses) > 1 and not self._workflow_skip(state, "LOOP_SKIP_ORTHOGONALITY_REVIEW", default_tiers={"fast_verify", "targeted_tune"}):
             check, accepted = self.assess_plan_orthogonality(state, plan, meta, parents)
             if not accepted:
                 def replan(current):
@@ -642,6 +642,41 @@ class Research:
             current.active_plan, current.batch_started = plan_id, meta.get("started", time.time())
             current.phase = "execute"
         self.update(commit, f"spawn:{plan_id}")
+
+    def _effective_workflow_tier(self, state) -> str:
+        """Adaptive workflow router with fail-safe escalation to full_explore on stagnation/failures."""
+        tier = (os.environ.get("LOOP_WORKFLOW_TIER") or "full_explore").strip().lower()
+        if tier not in {"fast_verify", "targeted_tune", "full_explore"}:
+            return "full_explore"
+        escalate = os.environ.get("LOOP_WORKFLOW_AUTO_ESCALATE", "1").strip().lower() not in {"0", "false", "no"}
+        if tier != "full_explore" and escalate:
+            if (
+                getattr(state, "stagnant_batches", 0) >= 1
+                or getattr(state, "rejected_batches", 0) >= 2
+                or getattr(state, "analysis_failures", 0) >= 1
+            ):
+                return "full_explore"
+        return tier
+
+    def _workflow_skip(self, state, env_key: str, *, default_tiers: set[str]) -> bool:
+        """Honor fine-grained `system_config.json` skip flags while NEVER skipping safeguards in `full_explore`."""
+        eff_tier = self._effective_workflow_tier(state)
+        if eff_tier == "full_explore":
+            return False
+        raw = os.environ.get(env_key)
+        if raw is not None and raw.strip() != "":
+            return raw.strip().lower() in {"1", "true", "yes"}
+        return eff_tier in default_tiers
+
+    def _effective_max_batches(self, state) -> int | None:
+        """Apply reduced batch budget for lighter tiers, automatically restoring full `max_batches` upon escalation."""
+        if self._effective_workflow_tier(state) == "full_explore":
+            return self.project.max_batches
+        override = (os.environ.get("LOOP_MAX_BATCHES_OVERRIDE") or "").strip()
+        if override.isdigit() and int(override) > 0:
+            base = self.project.max_batches
+            return min(base, int(override)) if base is not None else int(override)
+        return self.project.max_batches
 
     def assess_plan_orthogonality(self, state, plan, author, parents):
         proposed = self.evidence.put("research_plan_draft", {"plan": plan.model_dump(), "worker": author}, parents)
@@ -1510,7 +1545,7 @@ class Research:
             chosen = max(passed, key=lambda t: self.promotion_rank(t.metrics))
         if resolution and not resolution["accept"]:
             chosen, passed = None, []
-        if self.project.independent_review and not resolution:
+        if self.project.independent_review and not resolution and not self._workflow_skip(state, "LOOP_SKIP_INDEPENDENT_REVIEW", default_tiers={"fast_verify", "targeted_tune"}):
             triggers = []
             if self.native_pipeline:
                 triggers.append("native_pipeline_batch")
@@ -1580,10 +1615,13 @@ class Research:
             current.stagnant_batches = 0 if chosen else current.stagnant_batches + 1
             if chosen:
                 current.best_evidence, current.best_metrics, current.best_code = chosen.evidence, chosen.metrics, chosen.code_artifact
+            max_b = self._effective_max_batches(current)
+            skip_prog = self._workflow_skip(current, "LOOP_SKIP_PROGRESSIVE_RESEARCH", default_tiers={"fast_verify", "targeted_tune"})
+            skip_curate = self._workflow_skip(current, "LOOP_SKIP_CURATION_LLM", default_tiers={"fast_verify"})
             if passed:
                 current.stop_reason = "validation_targets_met"
                 current.after_curation = "finalize"
-            elif self.project.max_batches is not None and current.completed_batches >= self.project.max_batches:
+            elif max_b is not None and current.completed_batches >= max_b:
                 current.stop_reason = "batch_budget"
                 current.after_curation = "finalize"
             elif current.used >= self.project.max_experiments:
@@ -1603,13 +1641,13 @@ class Research:
                     avoid |= set(current.auto_refuted_targets)
                 current.research_avoid_targets = sorted(avoid)
                 current.research_questions = analysis.next_directions
-            elif analysis.research_questions:
+            elif analysis.research_questions and not skip_prog:
                 current.after_curation = "research"
                 current.research_mode, current.research_stage = "progressive", "query"
                 current.research_questions = analysis.research_questions
             else:
                 current.after_curation = "plan"
-            current.phase = "curate"
+            current.phase = current.after_curation if skip_curate else "curate"
         self.update(commit, "converge_batch:" + decision)
         self.report()
 

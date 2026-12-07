@@ -88,7 +88,40 @@
   },
   "scheduling": {
     "parallel_mode": "parallel_dual_gpu",
-    "max_paradigms": 4
+    "max_paradigms": 4,
+    "overlap_build_and_execute": true
+  },
+  "workflow_router": {
+    "enabled": true,
+    "default_tier": "auto",
+    "fallback_tier": "full_explore",
+    "auto_escalate_on_stagnation": true,
+    "tiers": {
+      "fast_verify": {
+        "max_batches": 2,
+        "skip_orthogonality_review": true,
+        "skip_independent_review": true,
+        "skip_progressive_research": true,
+        "skip_curation_llm": true,
+        "description": "极速验证档：目标明确/消融/复现/校准类范式，由战略 Agent 判定启用；跳过重复文献检索与冗余文本审稿，100% 保留冻结评估与 smoke_check 硬校验，遇停滞自动升级 full_explore 并恢复完整批次数。"
+      },
+      "targeted_tune": {
+        "max_batches": 2,
+        "skip_orthogonality_review": true,
+        "skip_independent_review": true,
+        "skip_progressive_research": true,
+        "skip_curation_llm": false,
+        "description": "定向调优档：架构明确/参数与模块精修类范式，跳过重复文献检索与正交审稿，保留知识库归档，遇停滞自动升级 full_explore 并恢复完整批次数。"
+      },
+      "full_explore": {
+        "max_batches": 3,
+        "skip_orthogonality_review": false,
+        "skip_independent_review": false,
+        "skip_progressive_research": false,
+        "skip_curation_llm": false,
+        "description": "完整探索档：全新架构/方向大改/高不确定性探索，运行完整 7-8 角色科学闭环。"
+      }
+    }
   },
   "tier1_v3_defaults": {
     "max_batches": 3,

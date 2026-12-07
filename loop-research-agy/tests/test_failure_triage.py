@@ -554,3 +554,26 @@ def test_converge_analyst_retry_curate_skip_and_memory_batch_analysis(tmp_path: 
     assert len(live_doc["batch_timeline"]) == 1
     assert live_doc["batch_timeline"][0]["summary"] == "Batch analyzed"
     assert "accuracy" in live_doc["delta_vs_baseline"]
+
+
+# 13. Adaptive workflow router: fast_verify caps max_batches & skips curation; stagnation escalates to full_explore & restores max_batches!
+def test_workflow_router_fast_verify_and_escalation_restores_max_batches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    engine = _make_engine(tmp_path, branches=1, max_tech=4)
+    monkeypatch.setenv("LOOP_WORKFLOW_TIER", "fast_verify")
+    monkeypatch.setenv("LOOP_WORKFLOW_AUTO_ESCALATE", "1")
+    monkeypatch.setenv("LOOP_MAX_BATCHES_OVERRIDE", "2")
+    monkeypatch.setenv("LOOP_SKIP_CURATION_LLM", "1")
+    monkeypatch.setenv("LOOP_SKIP_ORTHOGONALITY_REVIEW", "1")
+
+    st = engine.store.read()
+    assert engine._effective_workflow_tier(st) == "fast_verify"
+    assert engine._effective_max_batches(st) == 2
+    assert engine._workflow_skip(st, "LOOP_SKIP_CURATION_LLM", default_tiers={"fast_verify"}) is True
+    assert engine._workflow_skip(st, "LOOP_SKIP_ORTHOGONALITY_REVIEW", default_tiers={"fast_verify", "targeted_tune"}) is True
+
+    # Simulate stagnation -> MUST escalate to full_explore, restore project.max_batches (3), and re-enable all safeguards!
+    st.stagnant_batches = 1
+    assert engine._effective_workflow_tier(st) == "full_explore"
+    assert engine._effective_max_batches(st) == engine.project.max_batches == 3
+    assert engine._workflow_skip(st, "LOOP_SKIP_CURATION_LLM", default_tiers={"fast_verify"}) is False
+    assert engine._workflow_skip(st, "LOOP_SKIP_ORTHOGONALITY_REVIEW", default_tiers={"fast_verify", "targeted_tune"}) is False
