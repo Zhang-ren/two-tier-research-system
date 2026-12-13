@@ -28,12 +28,13 @@ from loop_research.models import (
 from loop_research.training import BASELINE_CODE
 
 
-def _make_engine(tmp_path: Path, *, branches: int = 2, max_experiments: int = 6,
+def _make_engine(tmp_path: Path, *, branches: int = 2, concurrency: int | None = None,
+                 max_experiments: int = 6,
                  resource_retries: int = 1, runtime_repairs: int = 2, max_tech: int = 4,
                  infrastructure_retries: int | None = None) -> Research:
     spec = json.loads((Path(__file__).parents[1] / "examples/breast-cancer.json").read_bytes())
     spec["branches"] = branches
-    spec["concurrency"] = 1
+    spec["concurrency"] = concurrency if concurrency is not None else branches
     spec["max_experiments"] = max_experiments
     spec["max_batches"] = 3
     spec["resource_retry_attempts"] = resource_retries
@@ -577,3 +578,36 @@ def test_workflow_router_fast_verify_and_escalation_restores_max_batches(tmp_pat
     assert engine._effective_max_batches(st) == engine.project.max_batches == 3
     assert engine._workflow_skip(st, "LOOP_SKIP_CURATION_LLM", default_tiers={"fast_verify"}) is False
     assert engine._workflow_skip(st, "LOOP_SKIP_ORTHOGONALITY_REVIEW", default_tiers={"fast_verify", "targeted_tune"}) is False
+
+
+# 14. Concurrency=1 strictly serializes training submissions across multi-branch batches without re-calling coder
+def test_concurrency_limit_serializes_training_submissions_without_recoding(tmp_path: Path):
+    engine = _make_engine(tmp_path, branches=2, concurrency=1, max_tech=4)
+    baseline = engine.evidence.get(engine.store.read().baseline_evidence)["content"]
+    worker = _DeterministicWorker()
+    engine.worker = worker
+    engine.platform = _ScriptedPlatform(engine.root, baseline, {
+        "preprocessing": [{"status": "succeeded", "metrics": {"accuracy": 0.96, "roc_auc": 0.99}}],
+        "classifier.LogisticRegression.C": [{"status": "succeeded", "metrics": {"accuracy": 0.98, "roc_auc": 0.995}}],
+    }, evaluator_sha256=engine.platform.evaluator_sha256)
+
+    engine.tick()  # plan -> 2 reserved tasks
+    s_exec1 = engine.tick()  # execute #1 -> codes both, submits ONLY 1 (concurrency=1), leaves 1 reserved
+    assert len(worker.coder_calls) == 2
+    assert len(engine.platform.submissions) == 1
+    assert sum(1 for t in s_exec1.active_tasks if t.status == "submitted") == 1
+    assert sum(1 for t in s_exec1.active_tasks if t.status == "reserved") == 1
+    assert all(t.code_artifact is not None for t in s_exec1.active_tasks)
+
+    s_mon1 = engine.tick()  # monitor #1 -> 1st succeeds, dispatches reserved queue back to execute
+    assert s_mon1.used == 1
+    assert s_mon1.phase == "execute"
+
+    s_exec2 = engine.tick()  # execute #2 -> reuses frozen code_artifact (ZERO new coder calls!), submits 2nd
+    assert len(worker.coder_calls) == 2
+    assert len(engine.platform.submissions) == 2
+    assert sum(1 for t in s_exec2.active_tasks if t.status == "submitted") == 1
+
+    s_mon2 = engine.tick()  # monitor #2 -> 2nd succeeds, moves cleanly to converge
+    assert s_mon2.used == 2
+    assert s_mon2.phase == "converge"

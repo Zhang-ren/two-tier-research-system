@@ -982,6 +982,11 @@ class Research:
                 current.phase = "plan" if current.rejected_batches < 3 else "review"
             self.update(reject_overlap, "replan_overlapping_batch:" + artifact)
             return
+        latest_before_submit = self.store.read()
+        active_submitted = sum(1 for t in latest_before_submit.active_tasks if t.status == "submitted")
+        already_frozen = {t.id: t.code_artifact for t in latest_before_submit.active_tasks}
+        submit_slots = max(0, max(1, int(self.project.concurrency)) - active_submitted)
+        submitted_now = 0
         for task_id, content, artifact in staged:
             def preserve(current, task_id=task_id, artifact=artifact, commit=content["commit"]):
                 task = next(t for t in current.active_tasks if t.id == task_id)
@@ -1004,8 +1009,11 @@ class Research:
                         task.status, task.error = "cancelled", reason
                     self.update(block, "block_refuted_candidate:" + blocked)
                     continue
-                self.update(preserve, "freeze_candidate_before_submit")
-                self.update(submit, "submit_training")
+                if already_frozen.get(task_id) != artifact:
+                    self.update(preserve, "freeze_candidate_before_submit")
+                if submitted_now < submit_slots:
+                    self.update(submit, "submit_training")
+                    submitted_now += 1
         self.update(lambda s: setattr(s, "phase", "monitor"), "await_training")
 
     def _read_job_stderr(self, receipt: str | None) -> str:
@@ -1374,7 +1382,8 @@ class Research:
                 current.phase, current.stop_reason = "review", reason
             self.update(exhausted_retries, reason)
             return
-        if retry_ids or runtime_requeue_ids:
+        has_reserved = any(t.status == "reserved" for t in latest.active_tasks)
+        if retry_ids or runtime_requeue_ids or has_reserved:
             def retry(current):
                 for t in current.active_tasks:
                     if t.id in retry_ids:
@@ -1384,9 +1393,13 @@ class Research:
                 "runtime_repair_or_resource_retry"
                 if runtime_requeue_ids
                 else (
-                    "retry_candidate_contract"
-                    if any(t.id in retry_ids and t.status == "contract_rejected" for t in latest.active_tasks)
-                    else "retry_infrastructure"
+                    "dispatch_reserved_concurrency_queue"
+                    if (has_reserved and not retry_ids)
+                    else (
+                        "retry_candidate_contract"
+                        if any(t.id in retry_ids and t.status == "contract_rejected" for t in latest.active_tasks)
+                        else "retry_infrastructure"
+                    )
                 )
             )
             self.update(retry, event)
