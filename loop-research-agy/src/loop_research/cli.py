@@ -415,11 +415,34 @@ def run(root: Path, interval: float = 3, max_ticks: int = 100):
     """Drive ticks. Set --max-ticks 0 to follow the study to a terminal phase."""
     if max_ticks < 0:
         raise typer.BadParameter("Use a nonnegative tick limit.", param_hint="--max-ticks")
-    ticks = range(max_ticks) if max_ticks else count()
-    for _ in ticks:
+    progress_ticks = 0
+    total_ticks = 0
+    max_total_wait = max(max_ticks * 20, 1200) if max_ticks else 0
+    last_sig: tuple | None = None
+    last_echo_ts = 0.0
+    while True:
+        if max_ticks and (progress_ticks >= max_ticks or total_ticks >= max_total_wait):
+            break
         engine = Research(root)
         state = engine.tick()
-        typer.echo(f"revision={state.revision} phase={state.phase} batch={state.batch} used={state.used}")
+        total_ticks += 1
+        waiting_replay = (
+            state.phase == "converge"
+            and bool(state.review_receipt)
+            and not state.review_resolution
+        )
+        phase_label = "converge(waiting_review_replay)" if waiting_replay else state.phase
+        is_pure_wait = waiting_replay or (
+            state.phase == "monitor" and any(t.status == "submitted" for t in state.active_tasks)
+        )
+        sig = (phase_label, state.batch, state.used, state.stop_reason)
+        now = time.monotonic()
+        if not is_pure_wait or sig != last_sig:
+            progress_ticks += 1
+        if sig != last_sig or not is_pure_wait or (now - last_echo_ts) >= 30.0 or state.phase in {"stopped", "complete", "review"}:
+            typer.echo(f"revision={state.revision} phase={phase_label} batch={state.batch} used={state.used}")
+            last_echo_ts = now
+            last_sig = sig
         if state.phase in {"stopped", "complete", "review"}:
             engine.report()
             return

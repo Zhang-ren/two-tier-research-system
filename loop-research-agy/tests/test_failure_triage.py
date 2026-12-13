@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -31,7 +32,8 @@ from loop_research.training import BASELINE_CODE
 def _make_engine(tmp_path: Path, *, branches: int = 2, concurrency: int | None = None,
                  max_experiments: int = 6,
                  resource_retries: int = 1, runtime_repairs: int = 2, max_tech: int = 4,
-                 infrastructure_retries: int | None = None) -> Research:
+                 infrastructure_retries: int | None = None,
+                 independent_review: bool = False) -> Research:
     spec = json.loads((Path(__file__).parents[1] / "examples/breast-cancer.json").read_bytes())
     spec["branches"] = branches
     spec["concurrency"] = concurrency if concurrency is not None else branches
@@ -42,7 +44,7 @@ def _make_engine(tmp_path: Path, *, branches: int = 2, concurrency: int | None =
     spec["max_unrecoverable_tech_failures"] = max_tech
     if infrastructure_retries is not None:
         spec["infrastructure_retries"] = infrastructure_retries
-    spec["independent_review"] = False
+    spec["independent_review"] = independent_review
     engine = Research.initialize(tmp_path / "run", Project.model_validate(spec))
     # Pre-seed a valid direction_pool so tests jump straight to plan -> execute -> monitor -> converge without live literature calls.
     paper_id = engine.evidence.put("paper_source", {
@@ -611,3 +613,136 @@ def test_concurrency_limit_serializes_training_submissions_without_recoding(tmp_
     s_mon2 = engine.tick()  # monitor #2 -> 2nd succeeds, moves cleanly to converge
     assert s_mon2.used == 2
     assert s_mon2.phase == "converge"
+
+
+# 15. converge() short-circuits while waiting for independent review replay (no repeated batch rewrites) and completes on ready
+def test_converge_review_replay_short_circuits_without_rewriting_batch(tmp_path: Path):
+    engine = _make_engine(tmp_path, branches=1, concurrency=1, max_tech=4, independent_review=True)
+    baseline = engine.evidence.get(engine.store.read().baseline_evidence)["content"]
+    engine.worker = _DeterministicWorker()
+
+    class _ReplayPollPlatform(_ScriptedPlatform):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.replay_polls = 0
+            self.cancelled_receipts: list[str] = []
+
+        def poll(self, receipt: str, metrics: list[str]) -> dict:
+            if receipt == "rcpt-replay-1":
+                self.replay_polls += 1
+                if self.replay_polls <= 3:
+                    return {"status": "running"}
+                return dict(self._receipt_to_result[receipt])
+            return super().poll(receipt, metrics)
+
+        def cancel(self, key: str) -> bool:
+            self.cancelled_receipts.append(key)
+            return True
+
+    engine.platform = _ReplayPollPlatform(engine.root, baseline, {
+        "classifier.LogisticRegression.C": [{"status": "succeeded", "metrics": {"accuracy": 0.98, "roc_auc": 0.995}}],
+    }, evaluator_sha256=engine.platform.evaluator_sha256)
+    engine.tick()  # plan
+    engine.tick()  # execute
+    engine.tick()  # monitor -> converge
+
+    # Seed state as if independent_review passed and submitted review_receipt='rcpt-replay-1'
+    st = engine.store.read()
+    task = st.active_tasks[0]
+    orig_measured = engine.evidence.get(task.evidence)["content"]
+    engine.platform._receipt_to_result["rcpt-replay-1"] = dict(orig_measured)
+    (engine.platform.root / "rcpt-replay-1").mkdir(parents=True, exist_ok=True)
+    (engine.platform.root / "rcpt-replay-1" / "receipt.json").write_text(
+        json.dumps({"key": "rcpt-replay-1", "submitted": time.time()}), encoding="utf-8"
+    )
+    payload = engine.analysis_payload(st)
+    analysis_obj, meta = engine.worker.run("analyst", payload, Analysis)
+    analysis_id = engine.evidence.put("batch_analysis", {"analysis": analysis_obj.model_dump(), "worker": meta}, payload["evidence_ids"])
+    review_id = engine.evidence.put("independent_review", {
+        "batch": st.batch, "analysis": analysis_id, "triggers": ["direction_decision"],
+        "expected_evidence": task.evidence, "agreed": True, "replay_evidence": task.evidence,
+    }, [analysis_id, task.evidence])
+    engine.store.change(
+        lambda s: (
+            setattr(s, "review_analysis", analysis_id),
+            setattr(s, "review_check", review_id),
+            setattr(s, "review_receipt", "rcpt-replay-1"),
+        ),
+        event="test_seed_review_replay",
+    )
+    # Track analysis_payload calls and batch file writes during the 3 running polls
+    ap_calls = 0
+    orig_ap = engine.analysis_payload
+    def _counted_ap(*args, **kwargs):
+        nonlocal ap_calls
+        ap_calls += 1
+        return orig_ap(*args, **kwargs)
+    engine.analysis_payload = _counted_ap
+
+    batch_file = engine.root / "batches" / "000001.json"
+    for i in range(1, 4):
+        s_wait = engine.tick()
+        assert s_wait.phase == "converge"
+        assert engine.platform.replay_polls == i
+        assert ap_calls == 0, "converge() must short-circuit without calling analysis_payload while replay is running!"
+        assert not batch_file.exists(), "batches/000001.json must NOT be written while replay is still running!"
+
+    # 4th tick: replay succeeds -> reuses prefetched result (no duplicate 5th poll!) and converges cleanly!
+    s_done = engine.tick()
+    assert engine.platform.replay_polls == 4
+    assert ap_calls == 1
+    assert batch_file.is_file()
+    assert s_done.phase == "curate"
+
+
+# 16. Stalled independent review replay exceeds timeout -> cancels receipt and pauses with review_replay_timeout
+def test_converge_review_replay_timeout_pauses_for_review(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("LOOP_REVIEW_REPLAY_TIMEOUT_SECONDS", "60")
+    engine = _make_engine(tmp_path, branches=1, concurrency=1, max_tech=4, independent_review=True)
+    baseline = engine.evidence.get(engine.store.read().baseline_evidence)["content"]
+    engine.worker = _DeterministicWorker()
+
+    class _HungReplayPlatform(_ScriptedPlatform):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.cancelled_receipts: list[str] = []
+
+        def poll(self, receipt: str, metrics: list[str]) -> dict:
+            if receipt == "rcpt-hung":
+                return {"status": "running"}
+            return super().poll(receipt, metrics)
+
+        def cancel(self, key: str) -> bool:
+            self.cancelled_receipts.append(key)
+            return True
+
+    engine.platform = _HungReplayPlatform(engine.root, baseline, {
+        "classifier.LogisticRegression.C": [{"status": "succeeded", "metrics": {"accuracy": 0.98, "roc_auc": 0.995}}],
+    }, evaluator_sha256=engine.platform.evaluator_sha256)
+    engine.tick()  # plan
+    engine.tick()  # execute
+    engine.tick()  # monitor -> converge
+
+    st = engine.store.read()
+    task = st.active_tasks[0]
+    (engine.platform.root / "rcpt-hung").mkdir(parents=True, exist_ok=True)
+    # Submitted 120s ago > 60s timeout
+    (engine.platform.root / "rcpt-hung" / "receipt.json").write_text(
+        json.dumps({"key": "rcpt-hung", "submitted": time.time() - 120.0}), encoding="utf-8"
+    )
+    review_id = engine.evidence.put("independent_review", {
+        "batch": st.batch, "analysis": None, "triggers": ["direction_decision"],
+        "expected_evidence": task.evidence, "agreed": True, "replay_evidence": task.evidence,
+    }, [task.evidence])
+    engine.store.change(
+        lambda s: (
+            setattr(s, "review_check", review_id),
+            setattr(s, "review_receipt", "rcpt-hung"),
+        ),
+        event="test_seed_hung_replay",
+    )
+
+    s_timeout = engine.tick()
+    assert s_timeout.phase == "review"
+    assert s_timeout.stop_reason == "review_replay_timeout"
+    assert "rcpt-hung" in engine.platform.cancelled_receipts

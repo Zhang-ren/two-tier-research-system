@@ -1500,6 +1500,11 @@ class Research:
         state = self.store.read()
         if not all(t.status in {"succeeded", "code_failed", "cancelled", "quarantined"} for t in state.active_tasks):
             raise ValueError("Cannot converge incomplete batch")
+        prefetched_replay: dict | None = None
+        if state.review_check and state.review_receipt and not state.review_resolution:
+            replay_state, prefetched_replay = self._poll_review_replay(state)
+            if replay_state in {"pending", "timed_out"}:
+                return
         payload = self.analysis_payload(state)
         evidence_ids = payload["evidence_ids"]
         resolution = self.evidence.get(state.review_resolution)["content"] if state.review_resolution else None
@@ -1568,7 +1573,7 @@ class Research:
                 triggers.append("repeated_non_improvement")
             if chosen or analysis.research_questions:
                 triggers.append("direction_decision")
-            if triggers and not self.review_selection(state, payload, analysis_id, chosen, triggers):
+            if triggers and not self.review_selection(state, payload, analysis_id, chosen, triggers, prefetched_replay=prefetched_replay):
                 return
         decision = self.evidence.put("batch_decision", {"batch": state.batch, "snapshot": batch,
             "baseline": state.best_evidence, "selected": chosen.evidence if chosen else None,
@@ -1668,13 +1673,13 @@ class Research:
         path = self.root / "reviews" / f"{batch:06d}-replay.json"
         return json.loads(path.read_bytes())["evidence"]
 
-    def review_selection(self, state, payload, analysis_id, chosen, triggers):
+    def review_selection(self, state, payload, analysis_id, chosen, triggers, *, prefetched_replay=None):
         # The independent session receives the original measurements without the analyst's conclusion.
         if state.review_check:
             if not state.review_receipt:
                 self.submit_review_replay(state)
                 return False
-            return self.collect_review_replay(state)
+            return self.collect_review_replay(state, prefetched_result=prefetched_replay)
         expected = chosen.evidence if chosen else None
         successful = [task for task in state.active_tasks if task.status == "succeeded"]
         declined = [task for task in successful if self.dominates(state.best_metrics, task.metrics)]
@@ -1812,14 +1817,69 @@ class Research:
                     return False, rounding
         return True, rounding
 
-    def collect_review_replay(self, state):
-        chosen = self.review_replay_task(state)
+    def _review_replay_timeout_seconds(self) -> float:
+        raw_override = (os.environ.get("LOOP_REVIEW_REPLAY_TIMEOUT_SECONDS") or "").strip()
+        if raw_override:
+            try:
+                val = float(raw_override)
+                if val > 0:
+                    return val
+            except ValueError:
+                pass
+        if self.command and getattr(self.command, "timeout_seconds", None):
+            return float(max(int(self.command.timeout_seconds) + 120, 1800))
+        return 1800.0
+
+    def _review_replay_elapsed_seconds(self, receipt: str | None) -> float | None:
+        if not receipt:
+            return None
+        try:
+            receipt_path = self.platform.root / receipt / "receipt.json"
+            if receipt_path.is_file():
+                submitted = json.loads(receipt_path.read_text(encoding="utf-8")).get("submitted")
+                if isinstance(submitted, (int, float)):
+                    return max(0.0, time.time() - float(submitted))
+        except Exception:
+            pass
+        return None
+
+    def _poll_review_replay(self, state) -> tuple[str, dict | None]:
         metrics = [m.name for m in self.project.metrics]
         result = self.platform.poll(state.review_receipt, metrics)
         if result["status"] == "unknown":
             result = self.platform.reconcile(state.review_receipt, metrics)
         if result["status"] in {"running", "unknown"}:
-            return False
+            elapsed = self._review_replay_elapsed_seconds(state.review_receipt)
+            limit = self._review_replay_timeout_seconds()
+            if elapsed is not None and elapsed >= limit:
+                try:
+                    self.platform.cancel(state.review_receipt)
+                except Exception:
+                    pass
+                parents = [p for p in (state.review_check, state.review_analysis) if p]
+                artifact = self.evidence.put("independent_review_replay_timeout", {
+                    "batch": state.batch,
+                    "receipt": state.review_receipt,
+                    "elapsed_seconds": round(elapsed, 2),
+                    "timeout_seconds": limit,
+                    "last_status": result.get("status"),
+                }, parents)
+                def timeout_pause(current):
+                    current.pending_review = artifact
+                    current.phase, current.stop_reason = "review", "review_replay_timeout"
+                self.update(timeout_pause, "review_replay_timeout:" + artifact)
+                return "timed_out", result
+            return "pending", result
+        return "ready", result
+
+    def collect_review_replay(self, state, *, prefetched_result: dict | None = None):
+        chosen = self.review_replay_task(state)
+        if prefetched_result is not None:
+            result = prefetched_result
+        else:
+            replay_state, result = self._poll_review_replay(state)
+            if replay_state in {"pending", "timed_out"} or result is None:
+                return False
         original = self.evidence.get(chosen.evidence)["content"]
         same, rounding = self.replay_comparison(state, chosen, original, result)
         artifact = self.evidence.put("independent_review_replay", {"analysis": state.review_analysis,
