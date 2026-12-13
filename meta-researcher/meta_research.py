@@ -199,7 +199,7 @@ class SurveyProposal(Strict):
     diagnosis_of_past_failures: str = Field(min_length=20, max_length=3000)
     hardware_scheduling_strategy: str = Field(min_length=20, max_length=1500)
     literature_survey: list[LiteratureReference] = Field(min_length=4, max_length=15)
-    paradigms: list[ParadigmProposal] = Field(min_length=3, max_length=8)
+    paradigms: list[ParadigmProposal] = Field(min_length=1, max_length=12)
     research_questions_for_user: list[str] = Field(min_length=2, max_length=5)
 
 
@@ -594,7 +594,10 @@ def cmd_survey(
         "3. Diagnose prior empirical failures AND promising partial results in `completed_paradigm_history`.\n"
         "4. Formulate `hardware_scheduling_strategy`: explain how to maximally utilize the detected CPU threads, RAM, "
         "and multiple GPUs.\n"
-        "5. Propose 4 distinct, well-justified candidate directions. For EACH direction:\n"
+        "5. Propose the exact number of orthogonal, well-justified candidate directions warranted by the research goal "
+        "(typically 1-8; up to 12 if needed). STRICT ANTI-PADDING & ANTI-MERGING RULE: NEVER invent filler directions "
+        "just to hit 4, and NEVER cram two independent hypotheses into one paradigm just to stay within 4; if `goal.json` "
+        "lists explicit directions, preserve them 1-to-1. For EACH direction:\n"
         "   - Fill `derived_from_conclusions`: 1-3 crisp bullets stating WHICH prior empirical conclusion/bottleneck directly motivated this direction;\n"
         "   - Judge and set `workflow_tier` (`fast_verify` for clear ablation/audit/calibration/reproduction checks; "
         "`targeted_tune` for well-defined architecture/hyperparameter refinement; `full_explore` for novel architectures "
@@ -1177,7 +1180,7 @@ def cmd_execute(
 def cmd_auto(
     goal_path: Path,
     workspace: Path,
-    max_paradigms: int,
+    max_paradigms: int | None = None,
     *,
     backend_mode: str | None = None,
     workflow_tier: str | None = None,
@@ -1194,10 +1197,17 @@ def cmd_auto(
     history_path = workspace / "paradigm_history.json"
     history = json.loads(history_path.read_text()) if history_path.is_file() else []
     done_ids = {h["paradigm_id"] for h in history if h.get("verdict") != "interrupted"}
+    effective_max = (
+        int(max_paradigms)
+        if max_paradigms is not None
+        else int(cfg.get("scheduling", {}).get("max_paradigms", 0) or 0)
+    )
     candidates = sorted(
         [p for p in queue["paradigms"] if p["id"] not in done_ids],
         key=lambda p: p["priority"],
-    )[:max_paradigms]
+    )
+    if effective_max > 0:
+        candidates = candidates[:effective_max]
     if not candidates:
         print("=== ALL USER-APPROVED PARADIGMS COMPLETED. RUN `survey` FOR NEXT STRATEGIC ROUND ===", flush=True)
         return
@@ -1471,7 +1481,7 @@ def main():
     p_auto = sub.add_parser("auto", help="Execute all user-approved paradigms with hardware-aware scheduling")
     p_auto.add_argument("goal", type=Path)
     p_auto.add_argument("workspace", type=Path)
-    p_auto.add_argument("--max-paradigms", type=int, default=4)
+    p_auto.add_argument("--max-paradigms", type=int, default=None, help="Max approved paradigms to run (0 or omitted = run all approved per system_config.json)")
     p_auto.add_argument("--mode", choices=VALID_BACKEND_MODES, default=None, help="Override execution backend mode")
     p_auto.add_argument("--workflow-tier", choices=VALID_WORKFLOW_TIERS, default=None, help="Override adaptive workflow tier")
     p_auto.add_argument("--skip-approval", action="store_true")

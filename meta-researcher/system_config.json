@@ -88,7 +88,7 @@
   },
   "scheduling": {
     "parallel_mode": "parallel_dual_gpu",
-    "max_paradigms": 4,
+    "max_paradigms": 0,
     "overlap_build_and_execute": true
   },
   "workflow_router": {

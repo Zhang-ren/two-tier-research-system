@@ -549,11 +549,16 @@ def test_workflow_with_gantt_and_sop() -> None:
                 return {"paradigm_id": pid, "verdict": "promising"}
             mr.cmd_build = _fake_build
             mr.cmd_execute = _fake_exec
-            mr.cmd_auto(ws / "goal.json", dag_ws, max_paradigms=4)
+            mr.cmd_auto(ws / "goal.json", dag_ws, max_paradigms=None)
         finally:
             mr.probe_hardware, mr.cmd_build, mr.cmd_execute = orig_probe, orig_build, orig_exec
         assert events_log.index("exec_start:p1") < events_log.index("build_done:p3"), events_log
         assert events_log.index("exec_done:p1") < events_log.index("exec_start:p3"), events_log
+        assert cfg_rt["scheduling"]["max_paradigms"] == 0
+        # Verify SurveyProposal schema accepts flexible 1..12 paradigm counts (no forced 4-direction padding/merging)
+        p_field = mr.SurveyProposal.model_fields["paradigms"]
+        meta_bounds = {type(m).__name__: m for m in p_field.metadata}
+        assert meta_bounds["MinLen"].min_length == 1 and meta_bounds["MaxLen"].max_length == 12
 
         print("ALL_UPGRADED_WORKFLOW_TESTS_PASSED")
 
