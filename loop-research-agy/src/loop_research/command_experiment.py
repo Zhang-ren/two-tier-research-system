@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import traceback
 from pathlib import Path, PurePosixPath
 
@@ -174,6 +175,7 @@ def run_command(root: Path, config: CommandExperiment, source: dict, code: str, 
         tmp = directory / "tmp"
         tmp.mkdir()
         env = build_command_env(directory, tmp, params_path, metrics_path, manifest, split, seed)
+        t_start = time.monotonic()
         if config.bridge_interpreter:
             from .bridge_runtime import run_bridge
             if set(visible) != {"folds"}:
@@ -185,6 +187,7 @@ def run_command(root: Path, config: CommandExperiment, source: dict, code: str, 
             with (logs / "command.stdout.log").open("wb") as out, (logs / "command.stderr.log").open("wb") as err:
                 subprocess.run(config.command, cwd=checkout, env=env, stdin=subprocess.DEVNULL,
                                stdout=out, stderr=err, check=True, timeout=config.timeout_seconds)
+        elapsed_seconds = round(max(0.0, time.monotonic() - t_start), 3)
         if not metrics_path.is_file() or metrics_path.is_symlink() or metrics_path.stat().st_size > 4_000_000:
             raise ValueError("Command must write a small regular JSON metrics file")
         output = json.loads(metrics_path.read_bytes())
@@ -208,7 +211,8 @@ def run_command(root: Path, config: CommandExperiment, source: dict, code: str, 
     return {**output, "split": split, "seed": seed, "code_sha256": digest(code.encode()),
             "data_sha256": digest(canonical([source["snapshot_sha256"], source["splits"]])),
             "evaluation_indices": evaluation_indices, "train_indices": train_indices,
-            "source_revision": source["revision"], "logs": str(logs)}
+            "source_revision": source["revision"], "logs": str(logs),
+            "elapsed_seconds": elapsed_seconds}
 
 
 def main():

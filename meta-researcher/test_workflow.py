@@ -560,6 +560,79 @@ def test_workflow_with_gantt_and_sop() -> None:
         meta_bounds = {type(m).__name__: m for m in p_field.metadata}
         assert meta_bounds["MinLen"].min_length == 1 and meta_bounds["MaxLen"].max_length == 12
 
+        # Verify _compute_paradigm_verdict (self-reported falsified/refuted, interrupted review, baseline fallback)
+        assert mr._compute_paradigm_verdict(
+            {"phase": "done", "stop_reason": "budget_exhausted"},
+            primary_metric="f1", direction="max", best_primary=0.90,
+            best_metrics={"f1": 0.90, "falsified": 1}, baseline_metrics={"f1": 0.80},
+            goal_baseline_val=0.80, frontier_vals=[0.80, 0.90],
+        ) == "falsified"
+        assert mr._compute_paradigm_verdict(
+            {"phase": "done", "stop_reason": "budget_exhausted"},
+            primary_metric="f1", direction="max", best_primary=0.90,
+            best_metrics={"f1": 0.90, "refuted": True}, baseline_metrics={"f1": 0.80},
+            goal_baseline_val=None, frontier_vals=[0.80, 0.90],
+        ) == "falsified"
+        assert mr._compute_paradigm_verdict(
+            {"phase": "review", "stop_reason": "review_replay_timeout"},
+            primary_metric="f1", direction="max", best_primary=0.85,
+            best_metrics={"f1": 0.85}, baseline_metrics={"f1": 0.80},
+            goal_baseline_val=0.80, frontier_vals=[0.80, 0.85],
+        ) == "interrupted"
+        # Missing goal.baseline_score: falls back to own baseline_metrics (no improvement -> falsified!)
+        assert mr._compute_paradigm_verdict(
+            {"phase": "done", "stop_reason": "budget_exhausted"},
+            primary_metric="f1", direction="max", best_primary=0.80,
+            best_metrics={"f1": 0.80}, baseline_metrics={"f1": 0.80},
+            goal_baseline_val=None, frontier_vals=[0.80],
+        ) == "falsified"
+        assert mr._compute_paradigm_verdict(
+            {"phase": "done", "stop_reason": "budget_exhausted"},
+            primary_metric="f1", direction="max", best_primary=0.85,
+            best_metrics={"f1": 0.85}, baseline_metrics={"f1": 0.80},
+            goal_baseline_val=None, frontier_vals=[0.80, 0.85],
+        ) == "promising"
+
+        # Verify _snapshot_upstream_dependencies + review_board.py ⚠️上游未完成 & Gantt CPU overlap + cmd_brief warning
+        prov_ws = ws.parent / "ws_prov"
+        prov_ws.mkdir(parents=True, exist_ok=True)
+        (prov_ws / "goal.json").write_text(json.dumps({
+            "objective": "Test upstream provenance", "primary_metric": "f1", "metric_direction": "max"
+        }), encoding="utf-8")
+        (prov_ws / "paradigm_queue.json").write_text(json.dumps({
+            "paradigms": [
+                {"id": "p_done", "title": "Done Up", "priority": 1, "depends_on": []},
+                {"id": "p_running", "title": "Running Up", "priority": 2, "depends_on": []},
+                {"id": "p_down", "title": "Downstream Fusion", "priority": 3, "depends_on": ["p_done", "p_running"]},
+            ]
+        }), encoding="utf-8")
+        (prov_ws / "paradigm_history.json").write_text(json.dumps([
+            {"paradigm_id": "p_done", "phase": "complete", "verdict": "promising", "best_metrics": {"f1": 0.82}, "completed_at": "2026-01-01T00:00:00Z"},
+        ]), encoding="utf-8")
+        (prov_ws / "runs" / "p_running").mkdir(parents=True, exist_ok=True)
+        (prov_ws / "runs" / "p_running" / "state.json").write_text(json.dumps({
+            "phase": "monitor", "completed_batches": 2, "best_metrics": {"f1": 0.79}
+        }), encoding="utf-8")
+        deps_snap, up_incomplete = mr._snapshot_upstream_dependencies(prov_ws, "p_down")
+        assert up_incomplete is True
+        by_dep = {d["paradigm_id"]: d for d in deps_snap}
+        assert by_dep["p_done"]["status_at_launch"] == "completed"
+        assert by_dep["p_running"]["status_at_launch"] == "in_progress" and by_dep["p_running"]["completed_batches"] == 2
+        # Add p_down to history with upstream_incomplete=True and verify review_board + cmd_brief
+        hist_prov = json.loads((prov_ws / "paradigm_history.json").read_text(encoding="utf-8"))
+        hist_prov.append({
+            "paradigm_id": "p_down", "phase": "complete", "verdict": "promising", "best_metrics": {"f1": 0.83},
+            "upstream_incomplete": True, "upstream_dependencies_snapshot": deps_snap,
+        })
+        (prov_ws / "paradigm_history.json").write_text(json.dumps(hist_prov), encoding="utf-8")
+        import review_board as _rb
+        board_path = _rb.render_review_board(prov_ws)
+        board_html = board_path.read_text(encoding="utf-8")
+        assert "上游未完成" in board_html
+        assert "canOverlapCpu" in board_html and "depEarliest" in board_html
+        brief_md = mr.cmd_brief(prov_ws)
+        assert "启动时上游未完成" in brief_md
+
         print("ALL_UPGRADED_WORKFLOW_TESTS_PASSED")
 
 

@@ -855,12 +855,18 @@ def cmd_build(workspace: Path, paradigm_id: str, goal_path: Path, *, timeout: in
         + harness_clause
         + f"3. `{entry_script}` MUST read `LOOP_PARAMETERS`, `LOOP_SPLIT_MANIFEST`, `LOOP_METRICS`, `LOOP_SEED` from env, "
         f"respect `CUDA_VISIBLE_DEVICES` (use `cuda:0` when CUDA is available), strictly enforce `{eval_proto}`, "
-        "and write `{\"metrics\": ..., \"fold_results\": ...}` to `LOOP_METRICS`.\n"
-        f"4. PERSISTENT CACHE RULE (CRITICAL): Tier-1 runs each candidate inside an ephemeral `checkout-*/repo/` temp directory that is deleted immediately after exit. "
+        "and write `{\"metrics\": ..., \"fold_results\": ...}` to `LOOP_METRICS`. "
+        "METRIC NAMING RULE: Every key inside `metrics` MUST use ONLY ASCII alphanumerics, `_`, `-`, and `.` "
+        "(NEVER `<`, `>`, `%`, `()`, `@`, `:`, or non-ASCII characters — MLflow rejects them).\n"
+        f"4. PERSISTENT CACHE & PARAM-HASH RULE (CRITICAL): Tier-1 runs each candidate inside an ephemeral `checkout-*/repo/` temp directory that is deleted immediately after exit. "
         f"NEVER write large precomputed features/embeddings/checkpoints under `Path(__file__).resolve().parent`! "
         f"MUST write and read persistent caches inside `Path(os.environ.get('LOOP_PARADIGM_CACHE_DIR', '{paradigm_cache_dir}'))` "
-        f"(and read cross-paradigm caches from `LOOP_SHARED_CACHE_DIR` if needed) using atomic `.tmp` + `os.replace()` writes.\n"
-        f"5. Create `smoke_check.py` (reads `LOOP_PARAMETERS_JSON`, verifies inputs & 1-step forward pass in <15s).\n"
+        f"(and read cross-paradigm caches from `LOOP_SHARED_CACHE_DIR` if needed) using atomic `.tmp` + `os.replace()` writes. "
+        "CACHE KEY RULE: Every persistent cache filename/key MUST include a deterministic hash of ALL tunable parameters that affect that cached artifact, so changing any parameter NEVER returns a stale baseline cache!\n"
+        "4b. CROSS-PARADIGM ARTIFACT CONTRACT (OOF / PREDICTIONS): Whenever exporting OOF predictions or intermediate features for downstream paradigms, ALWAYS include explicit metadata fields: "
+        "`score_semantics` (`probability` | `logit` | `rank` | `raw_score`), `default_threshold`, `sample_ids_sha256`, `split_protocol`, `paradigm_id`, and `generated_at`. "
+        "Downstream paradigms MUST assert `score_semantics` and `sample_ids_sha256` match before fusing (fail fast on mismatch instead of silently computing zero scores).\n"
+        f"5. Create `smoke_check.py`: `LOOP_PARAMETERS_JSON` is a FILE PATH (NOT a raw JSON string) — read it via `json.loads(Path(os.environ['LOOP_PARAMETERS_JSON']).read_text())`, verify inputs & 1-step forward pass in <15s.\n"
         f"6. Create `study_spec.json` for `loop-research-agy` with:\n"
         f"   - `command_experiment.repository = \"{repo_dir}\"`, `revision = \"HEAD\"`, "
         f"`command = [\"{exp_python}\", \"{entry_script}\"]`, `smoke_command = [\"{exp_python}\", \"smoke_check.py\"]`, `split_manifest = \"splits.json\"`\n"
@@ -979,6 +985,135 @@ def route_paradigm_workflow_tier(
     return fallback, tiers.get(fallback, {})
 
 
+def _snapshot_upstream_dependencies(workspace: Path, paradigm_id: str) -> tuple[list[dict], bool]:
+    """Record live provenance of declared `depends_on` upstream paradigms at launch time (never hard-blocks manual runs)."""
+    deps: list[str] = []
+    for qfile in (workspace / "paradigm_queue.json", workspace / "proposal_draft.json"):
+        if qfile.is_file():
+            try:
+                qdata = json.loads(qfile.read_text(encoding="utf-8"))
+                meta = next((p for p in qdata.get("paradigms", []) if p.get("id") == paradigm_id), None)
+                if meta:
+                    deps = [str(d).strip() for d in (meta.get("depends_on") or []) if str(d).strip()]
+                    break
+            except Exception:
+                pass
+    if not deps:
+        return [], False
+
+    history_path = workspace / "paradigm_history.json"
+    hist_by_id: dict[str, dict] = {}
+    if history_path.is_file():
+        try:
+            for item in json.loads(history_path.read_text(encoding="utf-8")):
+                if item.get("paradigm_id"):
+                    hist_by_id[item["paradigm_id"]] = item
+        except Exception:
+            pass
+
+    now_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+    snapshots: list[dict] = []
+    any_incomplete = False
+    for dep in deps:
+        h = hist_by_id.get(dep)
+        if h and h.get("verdict") != "interrupted" and h.get("phase") == "complete":
+            snapshots.append({
+                "paradigm_id": dep,
+                "status_at_launch": "completed",
+                "verdict": h.get("verdict"),
+                "best_primary": h.get("frontier_best_primary"),
+                "checked_at": now_str,
+            })
+            continue
+        any_incomplete = True
+        live_p = workspace / "runs" / dep / "live_summary.json"
+        state_p = workspace / "runs" / dep / "state.json"
+        if live_p.is_file():
+            try:
+                ls = json.loads(live_p.read_text(encoding="utf-8"))
+                snapshots.append({
+                    "paradigm_id": dep,
+                    "status_at_launch": "in_progress",
+                    "phase": ls.get("phase"),
+                    "completed_batches": ls.get("completed_batches", 0),
+                    "used": ls.get("used", 0),
+                    "best_metrics": ls.get("best_metrics") or {},
+                    "updated_at": ls.get("updated_at") or now_str,
+                    "checked_at": now_str,
+                })
+                continue
+            except Exception:
+                pass
+        if state_p.is_file():
+            try:
+                st = json.loads(state_p.read_text(encoding="utf-8"))
+                snapshots.append({
+                    "paradigm_id": dep,
+                    "status_at_launch": "in_progress",
+                    "phase": st.get("phase"),
+                    "completed_batches": st.get("completed_batches", 0),
+                    "used": st.get("used", 0),
+                    "best_metrics": st.get("best_metrics") or {},
+                    "checked_at": now_str,
+                })
+                continue
+            except Exception:
+                pass
+        snapshots.append({
+            "paradigm_id": dep,
+            "status_at_launch": "missing",
+            "checked_at": now_str,
+        })
+    return snapshots, any_incomplete
+
+
+def _compute_paradigm_verdict(
+    state: dict,
+    *,
+    primary_metric: str,
+    direction: str,
+    best_primary: float,
+    best_metrics: dict,
+    baseline_metrics: dict,
+    goal_baseline_val: float | int | None,
+    frontier_vals: list[float],
+) -> Literal["goal_met", "promising", "interrupted", "falsified"]:
+    """Strict, honest paradigm verdict: honors explicit falsification flags, review/interrupt stops, and true baseline deltas."""
+    stop_reason = str(state.get("stop_reason") or "")
+    phase = str(state.get("phase") or "")
+    if stop_reason in {"validation_targets_met", "offline_targets_met"}:
+        return "goal_met"
+    if phase == "review" or stop_reason in {
+        "infrastructure_retry_limit",
+        "infra_circuit_breaker",
+        "review_replay_timeout",
+        "planner_contract_retry_limit",
+        "analysis_contract_retry_limit",
+        "independent_review_disagreement",
+        "candidate_contract_retry_limit",
+        "unclassified_training_failure",
+        "research_evidence_insufficient",
+    }:
+        return "interrupted"
+    if stop_reason in {"paradigm_pivot", "paradigm_pivot_triggered"}:
+        return "falsified"
+    # Honor explicit self-reported falsification flags emitted by the paradigm code (e.g. falsified=1 / refuted=1).
+    for flag_key in ("falsified", "refuted", "hypothesis_falsified", "is_falsified"):
+        flag_val = (best_metrics or {}).get(flag_key)
+        if isinstance(flag_val, bool) and flag_val:
+            return "falsified"
+        if isinstance(flag_val, (int, float)) and float(flag_val) >= 1.0:
+            return "falsified"
+    ref_baseline = goal_baseline_val
+    if ref_baseline is None and isinstance((baseline_metrics or {}).get(primary_metric), (int, float)):
+        ref_baseline = float(baseline_metrics[primary_metric])
+    if ref_baseline is not None and frontier_vals:
+        eps = 1e-9
+        improved = (best_primary < float(ref_baseline) - eps) if direction.startswith("min") else (best_primary > float(ref_baseline) + eps)
+        return "promising" if improved else "falsified"
+    return "falsified"
+
+
 def cmd_execute(
     workspace: Path,
     paradigm_id: str,
@@ -997,6 +1132,14 @@ def cmd_execute(
     codex_roles = resolve_codex_roles(cfg, active_mode)
     codex_cfg = cfg.get("codex_settings", {})
     eff_tier, tier_cfg = route_paradigm_workflow_tier(workspace, paradigm_id, cfg, override=workflow_tier)
+    upstream_snapshot, upstream_incomplete = _snapshot_upstream_dependencies(workspace, paradigm_id)
+    if upstream_incomplete:
+        incomplete_names = [s["paradigm_id"] for s in upstream_snapshot if s.get("status_at_launch") != "completed"]
+        print(
+            f"=== NOTICE: Launching {paradigm_id} with incomplete upstream dependencies {incomplete_names} "
+            f"(recorded in provenance snapshot; report will be tagged upstream_incomplete=true) ===",
+            flush=True,
+        )
 
     repo_dir = (workspace / "paradigms" / paradigm_id).resolve()
     spec_path = repo_dir / "study_spec.json"
@@ -1105,24 +1248,28 @@ def cmd_execute(
         if frontier_vals
         else 0.0
     )
-    verdict: Literal["goal_met", "promising", "interrupted", "falsified"]
-    if state.get("stop_reason") in {"validation_targets_met", "offline_targets_met"}:
-        verdict = "goal_met"
-    elif state.get("stop_reason") in {"infrastructure_retry_limit", "infra_circuit_breaker"}:
-        verdict = "interrupted"
-    elif state.get("stop_reason") in {"paradigm_pivot", "paradigm_pivot_triggered"}:
-        verdict = "falsified"
-    elif baseline_val is not None:
-        improved = (best_primary < baseline_val) if direction.startswith("min") else (best_primary > baseline_val)
-        verdict = "promising" if improved else "falsified"
-    else:
-        verdict = "promising" if frontier_vals else "falsified"
-
     live_summary_path = run_dir / "live_summary.json"
     live_summary = json.loads(live_summary_path.read_text(encoding="utf-8")) if live_summary_path.is_file() else {}
     batch_timeline = list(live_summary.get("batch_timeline") or [])
     baseline_metrics = dict(live_summary.get("baseline_metrics") or {})
+    if not baseline_metrics and state.get("baseline_evidence"):
+        base_ev = run_dir / "evidence" / f"{state['baseline_evidence']}.json"
+        if base_ev.is_file():
+            try:
+                baseline_metrics = dict(json.loads(base_ev.read_text(encoding="utf-8")).get("content", {}).get("metrics") or {})
+            except Exception:
+                baseline_metrics = {}
     delta_vs_baseline = dict(live_summary.get("delta_vs_baseline") or {})
+    verdict = _compute_paradigm_verdict(
+        state,
+        primary_metric=primary_metric,
+        direction=direction,
+        best_primary=best_primary,
+        best_metrics=best_metrics,
+        baseline_metrics=baseline_metrics,
+        goal_baseline_val=baseline_val,
+        frontier_vals=frontier_vals,
+    )
     last_batch = batch_timeline[-1] if batch_timeline else {}
     mechanism_takeaway = str(last_batch.get("explanation") or last_batch.get("summary") or "")[:800]
     derived_next_directions = list(last_batch.get("next_directions") or [])[:6]
@@ -1162,6 +1309,8 @@ def cmd_execute(
         "quarantined_targets": quarantined_targets,
         "unrecoverable_tech_failures": unrecoverable_tech,
         "escalations": escalations,
+        "upstream_dependencies_snapshot": upstream_snapshot,
+        "upstream_incomplete": upstream_incomplete,
         "verdict": verdict,
         "finished_at": time.time(),
     }
@@ -1401,7 +1550,16 @@ def cmd_brief(workspace: Path) -> str:
             bv = h.get("frontier_best_primary")
             dv = (h.get("delta_vs_baseline") or {}).get(pm)
             ds = f" (Δ={dv:+.5f})" if isinstance(dv, (int, float)) else ""
-            lines.append(f"### {pid} (`{h.get('verdict')}`, `{pm}={bv}`{ds})")
+            up_tag = " · ⚠️ 启动时上游未完成" if h.get("upstream_incomplete") else ""
+            lines.append(f"### {pid} (`{h.get('verdict')}`, `{pm}={bv}`{ds}{up_tag})")
+            if h.get("upstream_incomplete") and h.get("upstream_dependencies_snapshot"):
+                inc = [
+                    f"{u.get('paradigm_id')}({u.get('status_at_launch')}@{u.get('checked_at', '')})"
+                    for u in h["upstream_dependencies_snapshot"]
+                    if u.get("status_at_launch") != "completed"
+                ]
+                if inc:
+                    lines.append("- **⚠️ 上游依赖状态（启动快照）**：" + "、".join(inc))
             if h.get("winning_change_summary"):
                 lines.append(f"- **关键有效改动**：{h['winning_change_summary']}")
             if h.get("mechanism_takeaway"):

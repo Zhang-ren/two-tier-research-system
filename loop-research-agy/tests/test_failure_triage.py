@@ -161,6 +161,7 @@ class _ScriptedPlatform:
                 "status": "succeeded",
                 "code_sha256": digest(code.encode()),
                 "metrics": outcome.get("metrics", {"accuracy": 0.96, "roc_auc": 0.99}),
+                **({"elapsed_seconds": outcome["elapsed_seconds"]} if "elapsed_seconds" in outcome else {}),
             }
         if outcome.get("stderr_tail"):
             jdir = self.root / receipt
@@ -746,3 +747,92 @@ def test_converge_review_replay_timeout_pauses_for_review(tmp_path: Path, monkey
     assert s_timeout.phase == "review"
     assert s_timeout.stop_reason == "review_replay_timeout"
     assert "rcpt-hung" in engine.platform.cancelled_receipts
+
+
+# 17. MLflow metric name sanitization prevents crashes on '<', '%', etc. and persists name mapping
+def test_mlflow_metric_name_sanitization_and_mapping(tmp_path: Path):
+    engine = _make_engine(tmp_path, branches=1, concurrency=1, max_tech=4)
+    st = engine.store.read()
+    # Unit check static helper including collision handling
+    used: set[str] = set()
+    assert engine._sanitize_mlflow_metric_name("b_rescue_rate_<0.15", used) == "b_rescue_rate_lt_0.15"
+    assert engine._sanitize_mlflow_metric_name("gain(%)", used) == "gain_pct"
+    assert engine._sanitize_mlflow_metric_name("score>=0.5", used) == "score_ge_0.5"
+    # Collision produces unique suffix
+    assert engine._sanitize_mlflow_metric_name("b_rescue_rate_<0.15", used) == "b_rescue_rate_lt_0.15_2"
+
+    # End-to-end track() with invalid MLflow metric names
+    base_code = engine.evidence.get(st.frontier[0].code_artifact)["content"]["code"]
+    base_res = dict(engine.evidence.get(st.baseline_evidence)["content"])
+    base_res["metrics"] = {
+        "accuracy": 0.91,
+        "b_rescue_rate_<0.15": 0.42,
+        "gain(%)": 3.5,
+        "score>=0.5": 0.88,
+        "f1_中文": 0.77,
+    }
+    art = engine.evidence.put("measured_test", base_res)
+    run_id = engine.track("test-sanitize", base_res, base_code, art)
+    assert run_id
+    mapping_path = engine.root / "tracking-artifacts" / art / "mlflow_metric_name_mapping.json"
+    assert mapping_path.is_file()
+    mapping = json.loads(mapping_path.read_text(encoding="utf-8"))
+    assert mapping["b_rescue_rate_<0.15"] == "b_rescue_rate_lt_0.15"
+    assert mapping["gain(%)"] == "gain_pct"
+    assert mapping["score>=0.5"] == "score_ge_0.5"
+    # Frozen evidence remains completely untouched
+    assert engine.evidence.get(art)["content"]["metrics"]["b_rescue_rate_<0.15"] == 0.42
+
+
+# 18. Stale cache key detection: identical metrics in <5% of parent runtime (>=10s) -> 0 budget + AI self-repair
+def test_stale_cache_detection_triggers_zero_budget_self_repair(tmp_path: Path):
+    engine = _make_engine(tmp_path, branches=1, concurrency=1, max_tech=4)
+    st = engine.store.read()
+    # Patch baseline evidence to have elapsed_seconds=120.0
+    base_rec = engine.evidence.get(st.baseline_evidence)
+    base_with_elapsed = dict(base_rec["content"], elapsed_seconds=120.0)
+    new_base_eid = engine.evidence.put("baseline_timed", base_with_elapsed)
+    engine.store.change(
+        lambda s: (
+            setattr(s, "baseline_evidence", new_base_eid),
+            setattr(s, "best_evidence", new_base_eid),
+            setattr(s.frontier[0], "evidence_id", new_base_eid),
+        ),
+        event="test_seed_timed_baseline",
+    )
+    engine.worker = _DeterministicWorker()
+    engine.platform = _ScriptedPlatform(engine.root, base_with_elapsed, {
+        "classifier.LogisticRegression.C": [
+            # Attempt 1: bit-for-bit identical metrics in 1.0s (< 5% of 120s) -> stale cache!
+            {"status": "succeeded", "metrics": dict(base_with_elapsed["metrics"]), "elapsed_seconds": 1.0},
+            # Attempt 2 (after AI self-repair): real improved measurement in 110s -> accepted!
+            {"status": "succeeded", "metrics": {"accuracy": 0.99, "roc_auc": 0.999}, "elapsed_seconds": 110.0},
+        ],
+    }, evaluator_sha256=engine.platform.evaluator_sha256)
+
+    engine.tick()  # plan
+    engine.tick()  # execute (attempt 1)
+    s_repaired = engine.tick()  # monitor detects stale cache -> 0 budget, routes to execute for AI self-repair
+    assert s_repaired.used == 0
+    assert s_repaired.phase == "execute"
+    t = s_repaired.active_tasks[0]
+    assert t.runtime_repairs == 1
+    assert t.failure_category == "code_bug"
+    assert t.non_scientific_failure is True
+    assert "stale cache" in json.dumps(t.runtime_repair_feedback or {}).lower()
+
+    # Negative check: fast baseline (<10s) must NOT trigger false positive
+    fast_base = dict(base_with_elapsed, elapsed_seconds=2.0)
+    fast_eid = engine.evidence.put("baseline_fast", fast_base)
+    s_fast = engine.store.read()
+    s_fast.baseline_evidence = fast_eid
+    s_fast.best_evidence = fast_eid
+    s_fast.frontier[0].evidence_id = fast_eid
+    assert engine._detect_stale_cache(s_fast, t, {"metrics": dict(base_with_elapsed["metrics"]), "elapsed_seconds": 0.01}) is None
+
+    # Complete attempt 2 -> succeeds and consumes 1 scientific budget
+    engine.tick()  # execute (attempt 2)
+    s_done = engine.tick()  # monitor -> converge
+    assert s_done.used == 1
+    assert s_done.phase == "converge"
+    assert s_done.active_tasks[0].status == "succeeded"

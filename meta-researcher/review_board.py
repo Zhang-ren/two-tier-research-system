@@ -614,23 +614,34 @@ function computeSchedule(activeParadigms, gpuCount, parallelMode) {{
 
   let serialTotal = 0;
   let globalCursor = 0;
+  const paradigmEndById = {{}};
   activeParadigms.forEach((p, pIdx) => {{
     const color = PALETTE[pIdx % PALETTE.length];
     const stages = defaultStagesFor(p);
-    let prevEnd = parallelMode === "parallel_dual_gpu" ? 0 : globalCursor;
+    let depEarliest = 0;
+    (p.depends_on || []).forEach(depId => {{
+      if (typeof paradigmEndById[depId] === "number") {{
+        depEarliest = Math.max(depEarliest, paradigmEndById[depId]);
+      }}
+    }});
+    let prevEnd = parallelMode === "parallel_dual_gpu" ? depEarliest : Math.max(globalCursor, depEarliest);
     stages.forEach(st => {{
       const dur = Math.max(0.5, Number(st.estimated_minutes) || 5);
       serialTotal += dur;
       let chosenLane;
+      let start;
       if (st.resource_type === "cpu") {{
         chosenLane = lanes[0];
+        // Allow overlapping CPU stages across paradigms in parallel mode when can_overlap_with_other_paradigms !== false
+        const canOverlapCpu = parallelMode === "parallel_dual_gpu" && st.can_overlap_with_other_paradigms !== false;
+        start = canOverlapCpu ? prevEnd : Math.max(prevEnd, chosenLane.freeAt);
       }} else {{
         // pick earliest free GPU lane
         chosenLane = lanes.slice(1).reduce((a, b) => (a.freeAt <= b.freeAt ? a : b));
+        start = Math.max(prevEnd, chosenLane.freeAt);
       }}
-      const start = Math.max(prevEnd, chosenLane.freeAt);
       const end = start + dur;
-      chosenLane.freeAt = end;
+      chosenLane.freeAt = Math.max(chosenLane.freeAt, end);
       chosenLane.bars.push({{
         paradigmId: p.id,
         paradigmTitle: p.title,
@@ -645,6 +656,7 @@ function computeSchedule(activeParadigms, gpuCount, parallelMode) {{
       }});
       prevEnd = end;
     }});
+    paradigmEndById[p.id] = prevEnd;
     globalCursor = prevEnd;
   }});
 
@@ -891,7 +903,7 @@ function renderAll() {{
       const metricSummary = Object.entries(m).slice(0, 6).map(([k, v]) => `${{k}}=${{typeof v === "number" ? Number(v).toFixed(4) : v}}`).join(" · ") || "-";
       return `<tr>
         <td><strong>${{esc(h.paradigm_id)}}</strong></td>
-        <td>${{esc(h.verdict)}} <span class="muted">(${{esc(h.stop_reason || h.phase)}})</span></td>
+        <td>${{esc(h.verdict)}} <span class="muted">(${{esc(h.stop_reason || h.phase)}})</span>${{h.upstream_incomplete ? ` · <span style="color:#fcd34d;" title="启动时部分上游依赖尚未完成，使用了阶段性中间结果">⚠️上游未完成</span>` : ""}}</td>
         <td><strong>${{esc(primaryName)}}=${{primaryVal.toFixed(5)}}</strong></td>
         <td>${{esc(metricSummary)}}</td>
         <td>nodes=${{h.graph_nodes ?? "-"}} / batches=${{h.completed_batches ?? "-"}}${{(h.quarantined_targets && h.quarantined_targets.length) ? ` · <span style="color:#fcd34d;">⚠️隔离:${{h.quarantined_targets.length}}</span>` : ""}}</td>

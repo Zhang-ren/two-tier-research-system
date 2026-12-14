@@ -6,6 +6,7 @@ import importlib
 import json
 import math
 import os
+import re
 import subprocess
 import tempfile
 import time
@@ -1228,6 +1229,16 @@ class Research:
                 continue
             self.verify_validation(result, state.baseline_evidence)
             if result["status"] == "succeeded":
+                stale_reason = self._detect_stale_cache(state, current_task, result)
+                if stale_reason:
+                    # Treat stale-cache hit (bit-for-bit identical metrics in <5% of parent runtime) as a 0-budget code_bug!
+                    result = {
+                        **result,
+                        "status": "code_failed",
+                        "failure_category": "stale_cache_bug",
+                        "error": stale_reason,
+                    }
+            if result["status"] == "succeeded":
                 artifact = self.evidence.put("training_result", result, [current_task.code_artifact, self.references()["protocol"]])
                 self.track(task.id, result, self.evidence.get(current_task.code_artifact)["content"]["code"], artifact)
                 def complete_ok(current, task_id=task.id, data=result, evidence_id=artifact):
@@ -2428,6 +2439,55 @@ class Research:
     def _finish(state, reason):
         state.phase, state.stop_reason = "complete", reason
 
+    def _detect_stale_cache(self, state: State, task: Task, result: dict) -> str | None:
+        """Detect stale cache key bugs: metrics bit-for-bit identical to parent AND runtime < 5% of parent (>= 10s)."""
+        cand_elapsed = result.get("elapsed_seconds")
+        if not isinstance(cand_elapsed, (int, float)):
+            return None
+        parent_eid = state.best_evidence or state.baseline_evidence
+        if task.hypothesis.parent_node_id:
+            node = next((n for n in state.frontier if n.id == task.hypothesis.parent_node_id), None)
+            if node and node.evidence_id:
+                parent_eid = node.evidence_id
+        if not parent_eid:
+            return None
+        try:
+            parent_content = self.evidence.get(parent_eid)["content"]
+        except Exception:
+            return None
+        parent_elapsed = parent_content.get("elapsed_seconds")
+        if not isinstance(parent_elapsed, (int, float)) or parent_elapsed < 10.0:
+            return None
+        cand_metrics = result.get("metrics") or {}
+        parent_metrics = parent_content.get("metrics") or {}
+        if not cand_metrics or cand_metrics != parent_metrics:
+            return None
+        if float(cand_elapsed) < 0.05 * float(parent_elapsed):
+            return (
+                f"Suspected stale cache key bug: candidate returned bit-for-bit identical metrics to parent "
+                f"in {float(cand_elapsed):.2f}s vs parent {float(parent_elapsed):.2f}s (<5% runtime). "
+                f"Include a hash of ALL tunable parameters in every persistent cache filename/key."
+            )
+        return None
+
+    @staticmethod
+    def _sanitize_mlflow_metric_name(key: str, used: set[str]) -> str:
+        """Sanitize metric names for MLflow (only alphanumerics, '_', '-', '.', ' ', '/'), preserving uniqueness."""
+        s = str(key or "metric")
+        for old, new in (("<=", "_le_"), (">=", "_ge_"), ("<", "_lt_"), (">", "_gt_"), ("%", "_pct_")):
+            s = s.replace(old, new)
+        s = re.sub(r"[^A-Za-z0-9_.\- /]", "_", s)
+        s = re.sub(r"_+", "_", s).strip(" _")
+        if not s:
+            s = "metric"
+        candidate = s[:240]
+        suffix = 2
+        while candidate in used:
+            candidate = f"{s[:230]}_{suffix}"
+            suffix += 1
+        used.add(candidate)
+        return candidate
+
     def track(self, name, result, code, artifact):
         if digest(code.encode()) != result.get("code_sha256"):
             raise ValueError("Tracking code does not match the measured model")
@@ -2443,12 +2503,21 @@ class Research:
         if runs:
             return runs[0].info.run_id
         run = client.create_run(experiment_id, tags={"mlflow.runName": name, "evidence_id": artifact})
+        used_keys: set[str] = set()
+        name_mapping: dict[str, str] = {}
         for key, value in result["metrics"].items():
-            client.log_metric(run.info.run_id, key, value)
+            if not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+                continue
+            safe_key = self._sanitize_mlflow_metric_name(key, used_keys)
+            if safe_key != key:
+                name_mapping[key] = safe_key
+            client.log_metric(run.info.run_id, safe_key, float(value))
         client.log_param(run.info.run_id, "seed", self.project.seed)
         client.log_param(run.info.run_id, "data_sha256", result["data_sha256"])
         artifacts = self.root / "tracking-artifacts" / artifact
         atomic(artifacts / "measured.json", canonical(result))
+        if name_mapping:
+            atomic(artifacts / "mlflow_metric_name_mapping.json", canonical(name_mapping))
         filename = "model.py"
         if self.command:
             filename = "candidate.json" if structural(self.command) else "parameters.json"
